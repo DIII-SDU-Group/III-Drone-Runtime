@@ -24,6 +24,7 @@ from fastapi import (
     WebSocketDisconnect,
     status,
 )
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from iii_drone_contracts import (
@@ -66,6 +67,7 @@ from iii_drone_contracts import (
 from .clock_sync import ChronyClockMonitor
 from .configuration import (
     ConfigurationRuntimeController,
+    ConfigurationServerUnavailable,
     ConfigurationPermissionGate,
     ConfigurationServerAdapter,
     RosConfigurationServerAdapter,
@@ -1309,6 +1311,18 @@ def create_app(
         description="Network-facing runtime/operator API for III-Drone GUI v2 and remote CLI.",
     )
     app.state.runtime_session_logs = runtime_session_logs
+
+    @app.exception_handler(ConfigurationServerUnavailable)
+    async def configuration_server_unavailable(
+        request: Request, exc: ConfigurationServerUnavailable
+    ) -> JSONResponse:
+        # A client polling while the runtime is stopped or starting gets a
+        # plain 503 instead of a 500 with a logged traceback (2026-11-30).
+        del request
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": str(exc)},
+        )
 
     @app.on_event("startup")
     async def start_runtime_services() -> None:

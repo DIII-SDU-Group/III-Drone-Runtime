@@ -30,7 +30,9 @@ from iii_drone_runtime.api import configuration as configuration_module
 from iii_drone_runtime.api.configuration import (
     ConfigurationPermission,
     ConfigurationRuntimeController,
+    ConfigurationServerUnavailable,
     RosConfigurationServerAdapter,
+    UnavailableConfigurationServerAdapter,
     _decode_canonical_object,
     _manifest_from_configuration_server_payload,
     _validate_session_status,
@@ -1332,3 +1334,20 @@ def test_constant_edit_is_persisted_pending_without_changing_active_value():
     assert parameter["persisted_value"] == "beta"
     assert manifest["status"]["pending_restart"] is True
     assert manifest["status"]["pending_constant_names"] == ["/control/immutable_name"]
+
+
+class _StoppedConfigurationServer(UnavailableConfigurationServerAdapter):
+    def manifest(self):
+        raise ConfigurationServerUnavailable(
+            "configuration server service unavailable: "
+            "/configuration/configuration_server/get_parameter_yaml"
+        )
+
+
+def test_configuration_state_answers_503_while_the_server_is_unreachable():
+    # 2026-11-30: polled while the runtime was stopped, the endpoint answered
+    # 500 and the Runtime API logged a traceback.
+    client = _client(_StoppedConfigurationServer())
+    response = client.get("/cli/configuration/state", headers=_headers(client))
+    assert response.status_code == 503
+    assert "configuration server service unavailable" in response.json()["detail"]

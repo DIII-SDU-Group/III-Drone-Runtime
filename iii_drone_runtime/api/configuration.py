@@ -407,6 +407,11 @@ def manifest_parameter_values(adapter: object, names: Sequence[str]) -> dict[str
     return {name: manifest_parameter_value(manifest, name) for name in names}
 
 
+class ConfigurationServerUnavailable(RuntimeError):
+    """The configuration server cannot be reached, e.g. while the runtime is
+    stopped or still starting. The API answers 503, not an internal error."""
+
+
 class ConfigurationServerAdapter(Protocol):
     def manifest(self) -> ConfigurationManifest: ...
 
@@ -446,37 +451,37 @@ class UnavailableConfigurationServerAdapter:
 
     def apply(self, request: ConfigurationApplyRequest) -> ConfigurationApplyResponse:
         del request
-        raise RuntimeError("configuration server is unavailable")
+        raise ConfigurationServerUnavailable("configuration server is unavailable")
 
     def save_snapshot(self, request: SnapshotSaveRequest) -> SnapshotOperationResponse:
         del request
-        raise RuntimeError("configuration server is unavailable")
+        raise ConfigurationServerUnavailable("configuration server is unavailable")
 
     def load_snapshot(self, request: SnapshotLoadRequest) -> SnapshotOperationResponse:
         del request
-        raise RuntimeError("configuration server is unavailable")
+        raise ConfigurationServerUnavailable("configuration server is unavailable")
 
     def list_snapshots(self) -> list[SnapshotSummary]:
         return []
 
     def download_snapshot(self, request: SnapshotDownloadRequest) -> dict[str, Any]:
         del request
-        raise RuntimeError("configuration server is unavailable")
+        raise ConfigurationServerUnavailable("configuration server is unavailable")
 
     def journal(
         self, *, session_id: str | None, after_sequence: int, limit: int
     ) -> dict[str, Any]:
         del session_id, after_sequence, limit
-        raise RuntimeError("configuration server is unavailable")
+        raise ConfigurationServerUnavailable("configuration server is unavailable")
 
     def set_default_snapshot(
         self, request: SnapshotSetDefaultRequest
     ) -> SnapshotOperationResponse:
         del request
-        raise RuntimeError("configuration server is unavailable")
+        raise ConfigurationServerUnavailable("configuration server is unavailable")
 
     def activate_pending_boot_parameters(self) -> dict[str, Any]:
-        raise RuntimeError("configuration server is unavailable")
+        raise ConfigurationServerUnavailable("configuration server is unavailable")
 
 
 class RosConfigurationServerAdapter:
@@ -840,7 +845,7 @@ class RosConfigurationServerAdapter:
         try:
             from iii_drone_interfaces import srv as srv_module
         except Exception as exc:
-            raise RuntimeError(
+            raise ConfigurationServerUnavailable(
                 "ROS configuration server services are unavailable"
             ) from exc
 
@@ -848,7 +853,7 @@ class RosConfigurationServerAdapter:
         fq_name = f"{self.namespace}/{service_name}"
         node = self.node_provider() if self.node_provider is not None else self.node
         if node is None:
-            raise RuntimeError("runtime ROS node is unavailable")
+            raise ConfigurationServerUnavailable("runtime ROS node is unavailable")
         if node is not self._client_node:
             self._clients.clear()
             self._client_node = node
@@ -857,7 +862,7 @@ class RosConfigurationServerAdapter:
             client = create_reentrant_client(node, service_type, fq_name)
             self._clients[fq_name] = client
         if not client.wait_for_service(timeout_sec=SERVICE_DISCOVERY_TIMEOUT_SECONDS):
-            raise RuntimeError(f"configuration server service unavailable: {fq_name}")
+            raise ConfigurationServerUnavailable(f"configuration server service unavailable: {fq_name}")
 
         def call(request: Any) -> Any:
             return wait_for_service_response(
