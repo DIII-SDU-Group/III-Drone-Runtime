@@ -76,6 +76,7 @@ from .configuration import (
     register_configuration_command_handlers,
 )
 from .custom_operations import (
+    POSITION_FRAMES,
     NonblockingCustomOperationClient,
     OperationEvent,
     OperationReadinessContext,
@@ -116,6 +117,14 @@ from .mission_intents import (
 from .mdns import RuntimeApiAdvertiser
 from .operation_status import CustomOperationStatusCache
 from .operation_commands import register_custom_operation_command_handlers
+from .opti_track_calibration import (
+    CALIBRATION_PROFILES,
+    CalibrationServiceAdapter,
+    ConfigurationAlignmentPersister,
+    OptiTrackCalibrationMonitor,
+    RosCalibrationServiceAdapter,
+    register_opti_track_calibration_command_handlers,
+)
 from .payload import (
     GripperServiceAdapter,
     PayloadPermissionGate,
@@ -348,6 +357,7 @@ def create_app(
     custom_operation_transport: object | None = None,
     payload_status: PayloadStatusCache | None = None,
     gripper_service: GripperServiceAdapter | None = None,
+    opti_track_calibration_service: CalibrationServiceAdapter | None = None,
     perception_status: PerceptionStatusCache | None = None,
     pl_mapper_service: PLMapperServiceAdapter | None = None,
     powerline_overview_service: PowerlineOverviewServiceAdapter | None = None,
@@ -409,8 +419,17 @@ def create_app(
         enabled=runtime_settings.px4_command_transport_enabled,
     )
     runtime_px4_ros_state = px4_ros_state or RosPx4StateCache()
+    # Bound late: the configuration controller is built further down.
+    runtime_opti_track_calibration = OptiTrackCalibrationMonitor(
+        enabled=runtime_settings.profile in CALIBRATION_PROFILES,
+        persister=ConfigurationAlignmentPersister(
+            controller_provider=lambda: runtime_configuration
+        ),
+        event_log=event_log,
+    )
     runtime_external_vision = ExternalVisionMonitor(
-        enabled=runtime_settings.profile in EXTERNAL_VISION_PROFILES
+        enabled=runtime_settings.profile in EXTERNAL_VISION_PROFILES,
+        calibration=runtime_opti_track_calibration,
     )
     runtime_hil_charge_relay = HilSimBatteryChargeRelay(
         enabled=runtime_settings.profile == "hil"
@@ -1052,6 +1071,7 @@ def create_app(
             mission_active=mission.latest.get("mission_active") is True
             or mission.mission_state == "active",
             active_operation_id=state.active_operation_id,
+            available_frames=set(POSITION_FRAMES),
         )
 
     def operation_event_sink(event: OperationEvent) -> None:
@@ -1265,6 +1285,17 @@ def create_app(
             ),
             event_log=event_log,
         )
+        register_opti_track_calibration_command_handlers(
+            dispatcher,
+            service=opti_track_calibration_service
+            or RosCalibrationServiceAdapter(
+                node_provider=lambda: runtime_ros_executor.node
+            ),
+            monitor=runtime_opti_track_calibration,
+            event_log=event_log,
+            profile=runtime_settings.profile,
+            mutation_gate=runtime_mutation_gate,
+        )
         register_payload_command_handlers(
             dispatcher,
             status_cache=runtime_payload_status,
@@ -1337,6 +1368,7 @@ def create_app(
                 runtime_map.subscribe,
                 runtime_px4_ros_state.subscribe,
                 runtime_external_vision.subscribe,
+                runtime_opti_track_calibration.subscribe,
                 runtime_hil_charge_relay.subscribe,
                 runtime_hil_battery_status_relay.subscribe,
                 runtime_drone_awareness.subscribe,

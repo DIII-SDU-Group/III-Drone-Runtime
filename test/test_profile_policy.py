@@ -168,7 +168,7 @@ def test_opti_track_still_dispatches_its_flight_basics_commands():
     fly = _start(
         client,
         CommandId.CUSTOM_OPERATION_FLY_TO_POSITION_START.value,
-        {"arguments": {"frame_id": "map", "x": 0, "y": 0, "z": 1, "yaw": 0}},
+        {"arguments": {"frame_id": "world", "x": 0, "y": 0, "z": 1, "yaw": 0}},
     )
     rosbags = _start(client, CommandId.ROSBAG_LIST.value)
 

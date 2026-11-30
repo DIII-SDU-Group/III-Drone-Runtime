@@ -46,11 +46,14 @@ class ExternalVisionMonitor:
         relay_stale_after_seconds: float = 2.0,
         fusion_stale_after_seconds: float = 3.0,
         origin_stale_after_seconds: float = 3.0,
+        calibration: Any | None = None,
     ):
         self.enabled = enabled
         self.relay_stale_after_seconds = relay_stale_after_seconds
         self.fusion_stale_after_seconds = fusion_stale_after_seconds
         self.origin_stale_after_seconds = origin_stale_after_seconds
+        # The pose relay's body-alignment calibration (OptiTrackCalibrationMonitor).
+        self.calibration = calibration
         self._lock = threading.Lock()
         self._relay: dict[str, Any] | None = None
         self._relay_at: datetime | None = None
@@ -200,6 +203,7 @@ class ExternalVisionMonitor:
             fusion_timestamp=fusion_at,
             origin_valid=origin_valid,
             origin_freshness=origin_freshness,
+            calibration=self.calibration.state(current) if self.calibration is not None else None,
         )
 
 

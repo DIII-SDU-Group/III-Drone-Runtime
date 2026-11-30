@@ -30,6 +30,11 @@ SUPPORTED_OPERATIONS = {
 }
 
 
+# Position targets are given in the world frame or relative to the aircraft
+# (the configured /tf/world_frame_id and /tf/drone_frame_id).
+POSITION_FRAMES = frozenset({"world", "drone"})
+
+
 @dataclass(frozen=True)
 class OperationReadinessContext:
     custom_operation_mode_registered: bool = False
