@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import inspect
 import math
@@ -27,6 +27,7 @@ from iii_drone_contracts import (
 
 from .dispatch import DispatchRegistry
 from .events import RuntimeEventLog
+from .px4_clock import Px4ClockKeeper
 
 
 _DEFAULT_CONNECTION_TIMEOUT_SECONDS = 12.0
@@ -62,6 +63,8 @@ class Px4CommandTransportStatus:
     arming_checks_passed: bool | None = None
     reconnect_attempts: int = 0
     last_error: str | None = None
+    # PX4's real-time clock as the clock keeper sees it (aircraft profiles).
+    px4_clock: dict[str, Any] | None = None
 
     @property
     def command_available(self) -> bool:
@@ -84,6 +87,7 @@ class Px4CommandTransportStatus:
             "reconnect_attempts": self.reconnect_attempts,
             "last_error": self.last_error,
             "command_available": self.command_available,
+            "px4_clock": self.px4_clock,
         }
 
     def as_vehicle_state(self) -> VehicleDomainState:
@@ -232,6 +236,7 @@ class PersistentPx4CommandAdapter:
         reconnect_backoff_seconds: float = 1.0,
         stale_after_seconds: float = 3.0,
         connection_timeout_seconds: float = _DEFAULT_CONNECTION_TIMEOUT_SECONDS,
+        clock_keeper: Px4ClockKeeper | None = None,
     ):
         if not math.isfinite(connection_timeout_seconds) or connection_timeout_seconds <= 0.0:
             raise ValueError("connection_timeout_seconds must be a positive finite value")
@@ -241,6 +246,7 @@ class PersistentPx4CommandAdapter:
         self.reconnect_backoff_seconds = reconnect_backoff_seconds
         self.stale_after_seconds = stale_after_seconds
         self.connection_timeout_seconds = connection_timeout_seconds
+        self.clock_keeper = clock_keeper
         self._system: Any | None = None
         self._monitor_task: asyncio.Task | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -306,12 +312,14 @@ class PersistentPx4CommandAdapter:
             and status.last_update_at is not None
             and (datetime.now(timezone.utc) - status.last_update_at).total_seconds() > self.stale_after_seconds
         ):
-            return self._status_with(
+            status = self._status_with(
                 status,
                 connected=False,
                 source_availability=SourceAvailability.DEGRADED.value,
                 degraded_reason="PX4 MAVSDK telemetry is stale",
             )
+        if self.clock_keeper is not None:
+            status = replace(status, px4_clock=self.clock_keeper.state().as_dict())
         return status
 
     async def arm(self) -> Px4CommandTelemetry:
@@ -480,6 +488,14 @@ class PersistentPx4CommandAdapter:
             tasks.append(
                 asyncio.create_task(
                     self._watch_telemetry(health(), "arming_checks_passed")
+                )
+            )
+        if self.clock_keeper is not None:
+            # Never ends on its own and keeps its failures to itself, so it
+            # cannot end the connection.
+            tasks.append(
+                asyncio.create_task(
+                    self.clock_keeper.run(system, lambda: self.status().armed)
                 )
             )
         try:

@@ -13,6 +13,9 @@ import uuid
 
 
 AIRCRAFT_PROFILES = {"real", "opti_track", "hil"}
+# Profiles whose PX4 is the physical flight controller; in HIL and SIM the
+# simulated PX4 takes its clock from the workstation.
+PX4_CLOCK_PROFILES = {"real", "opti_track"}
 
 
 from fastapi import (
@@ -149,6 +152,7 @@ from .profile_policy import (
     RuntimeProfilePolicy,
 )
 from .px4_adapter import PersistentPx4CommandAdapter, register_px4_command_handlers
+from .px4_clock import Px4ClockKeeper
 from .px4_state import (
     FusedPx4StateProvider,
     HilPx4BatteryStatusRelay,
@@ -414,9 +418,25 @@ def create_app(
     runtime_operation_status = operation_status or CustomOperationStatusCache()
     runtime_payload_status = payload_status or PayloadStatusCache()
     runtime_perception_status = perception_status or PerceptionStatusCache()
+    def px4_clock_event(message: str) -> None:
+        event_log.append(
+            OperatorEvent(
+                event_id=str(uuid.uuid4()),
+                source=EventSource.RUNTIME,
+                category="px4_clock",
+                severity="info",
+                message=message,
+            )
+        )
+
     runtime_px4_adapter = px4_adapter or PersistentPx4CommandAdapter(
         endpoint=runtime_settings.px4_mavlink_endpoint,
         enabled=runtime_settings.px4_command_transport_enabled,
+        clock_keeper=Px4ClockKeeper(
+            enabled=runtime_settings.profile in PX4_CLOCK_PROFILES,
+            host_clock=runtime_clock.state,
+            event=px4_clock_event,
+        ),
     )
     runtime_px4_ros_state = px4_ros_state or RosPx4StateCache()
     # Bound late: the configuration controller is built further down.
