@@ -295,6 +295,15 @@ def test_opti_track_preflight_uses_external_vision_instead_of_gps_and_overviews(
     assert mission["latest"]["overview_rejections"] == []
 
 
+def test_preflight_sources_are_labels_not_paths():
+    # Clients (the iii CLI) refuse a value starting with "/" as a leaked
+    # filesystem path; a ROS topic as a source made `iii mission status` fail.
+    for profile in ("opti_track", "real"):
+        items = _client(profile=profile).get("/mission/status").json()["preflight"]["items"]
+        for item in items:
+            assert not str(item["source"]).startswith("/"), (profile, item["key"], item["source"])
+
+
 def test_real_profile_keeps_its_gps_and_overview_preflight():
     mission = _client(profile="real").get("/mission/status").json()
 

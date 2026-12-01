@@ -251,7 +251,9 @@ def external_vision_preflight_items(vehicle: VehicleDomainState) -> list[Inspect
                 and vision.relay_freshness == "fresh"
                 and vision.relay_stale is False
             ),
-            source=POSE_RELAY_HEALTH_TOPIC,
+            # A label like the other preflight sources: clients treat any
+            # value starting with "/" as a filesystem path and refuse it.
+            source="OptiTrack pose relay health",
             detail=_relay_detail(vision),
         ),
     ]
