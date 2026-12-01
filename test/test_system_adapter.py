@@ -144,3 +144,42 @@ def test_subprocess_systemd_runner_reuses_is_active_briefly_and_forgets_on_start
     runner.restart("iii-system-daemon.service")
     assert runner.is_active("iii-system-daemon.service")
     assert [command[:2] for command in calls].count(["systemctl", "is-active"]) == 3
+
+
+def test_system_adapter_classifies_iii_and_reports_the_log_session(tmp_path):
+    class _Daemon(_FakeDaemonClient):
+        def __init__(self, snapshot):
+            super().__init__()
+            self.snapshot = snapshot
+
+        def runtime_status(self):
+            return self.snapshot
+
+    session = tmp_path / "2026-12-01" / "2026-12-01_14-15-02Z"
+    (session / "pose_relay").mkdir(parents=True)
+    stopped = {
+        "booted": True,
+        "active": False,
+        "processes": {"pose_relay": {"alive": True, "desired_active": False}},
+        "services": {"agent": {"alive": False}},
+        "session_id": "2026-12-01_14-15-02Z",
+        "session_dir": str(session),
+    }
+    adapter = RuntimeSystemAdapter(daemon_client=_Daemon(stopped), systemd=_FakeSystemd(active=True))
+    status = adapter.status()
+    assert status.iii_state == "stopped"
+    assert status.log_session_id == "2026-12-01_14-15-02Z"
+    assert status.as_dict()["log_session_dir"] == str(session)
+    # An entity's logs are the session's when it holds them, else the daemon's.
+    assert adapter.log_dir("pose_relay", session_dir=session) == str(session / "pose_relay")
+    assert adapter.log_dir("mission_executor", session_dir=session) == "/tmp/mission_executor"
+    assert adapter.log_dir("../etc", session_dir=session) == "/tmp/../etc"
+
+    nested = {"booted": True, "active": True, "session": {"id": "s-1", "dir": "/x/s-1"}}
+    status = RuntimeSystemAdapter(daemon_client=_Daemon(nested), systemd=_FakeSystemd(active=True)).status()
+    assert (status.iii_state, status.log_session_id, status.log_session_dir) == ("running", "s-1", "/x/s-1")
+
+    down = RuntimeSystemAdapter(daemon_client=_FakeDaemonClient(ping=False), systemd=_FakeSystemd(active=False))
+    assert down.status().iii_state == "stopped"
+    hung = RuntimeSystemAdapter(daemon_client=_FakeDaemonClient(ping=False), systemd=_FakeSystemd(active=True))
+    assert hung.status().iii_state == "unknown"

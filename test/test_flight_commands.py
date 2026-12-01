@@ -764,7 +764,7 @@ def test_mission_activation_requires_explicit_stable_mode_key():
     assert response.rejection.message == "mission activation requires a stable mode_key"
 
 
-def test_mission_activation_fails_before_mode_request_when_recording_gate_fails():
+def test_mission_activation_fails_before_mode_request_when_preflight_fails():
     tracker = ControlTransitionTracker()
     mode_adapter = _ModeAdapter()
     registry = DispatchRegistry.empty()

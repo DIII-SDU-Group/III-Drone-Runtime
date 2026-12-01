@@ -499,7 +499,6 @@ class PerceptionCommandHandlers:
         overview_service: PowerlineOverviewServiceAdapter,
         pylon_service: PylonOverviewServiceAdapter,
         event_log: RuntimeEventLog,
-        recording_precondition: Callable[[], dict[str, Any]] | None = None,
     ):
         self.status_cache = status_cache
         self.permission_gate = permission_gate
@@ -507,7 +506,6 @@ class PerceptionCommandHandlers:
         self.overview_service = overview_service
         self.pylon_service = pylon_service
         self.event_log = event_log
-        self.recording_precondition = recording_precondition
 
     def register(self, registry: DispatchRegistry) -> None:
         for command_id in PL_MAPPER_COMMANDS:
@@ -546,8 +544,6 @@ class PerceptionCommandHandlers:
                 readiness_rejections = self.status_cache.powerline_capture_rejections()
                 if readiness_rejections:
                     return self._reject(request, "; ".join(readiness_rejections), ErrorCode.DEGRADED_STATE)
-            if request.command_id in {CommandId.POWERLINE_OVERVIEW_UPDATE.value, CommandId.PYLON_CAPTURE_CURRENT.value} and self.recording_precondition is not None:
-                self.recording_precondition()
             if request.command_id in PL_MAPPER_COMMANDS:
                 result = self.pl_mapper_service.command(
                     PL_MAPPER_COMMANDS[request.command_id],
@@ -634,7 +630,6 @@ def register_perception_command_handlers(
     overview_service: PowerlineOverviewServiceAdapter,
     pylon_service: PylonOverviewServiceAdapter,
     event_log: RuntimeEventLog,
-    recording_precondition: Callable[[], dict[str, Any]] | None = None,
 ) -> PerceptionCommandHandlers:
     handlers = PerceptionCommandHandlers(
         status_cache=status_cache,
@@ -643,7 +638,6 @@ def register_perception_command_handlers(
         overview_service=overview_service,
         pylon_service=pylon_service,
         event_log=event_log,
-        recording_precondition=recording_precondition,
     )
     handlers.register(registry)
     return handlers

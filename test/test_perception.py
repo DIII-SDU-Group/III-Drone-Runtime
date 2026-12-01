@@ -50,27 +50,11 @@ class _FakePylonService:
 
 
 class _FakeRosbagAdapter:
-    def __init__(self):
-        self.recording = False
-        self.started = []
-
     def status(self):
-        return {"recording": self.recording, "owner": "inspection" if self.recording else "unknown", "free_space_bytes": 10 << 30}
-
-    def start(self, request):
-        self.started.append(request)
-        self.recording = True
-        return {"success": True, "recording": True, "owner": request.get("owner")}
-
-    def stop(self, request):
-        self.recording = False
-        return {"success": True, "was_running": True}
+        return {"recording": False, "free_space_bytes": 10 << 30}
 
     def list_recordings(self):
         return []
-
-    def download(self, recording_id):
-        return {"recording_id": recording_id}
 
 
 def test_ros_service_adapter_waits_for_existing_executor_without_spinning_node():
@@ -349,8 +333,7 @@ def test_powerline_overview_update_uses_typed_service_adapter():
 def test_powerline_overview_readiness_rejection_is_retryable():
     status = _perception_status()
     status.handle_live_powerline(SimpleNamespace(lines=[object(), object(), object()]))
-    rosbag_adapter = _FakeRosbagAdapter()
-    client = _client(perception_status=status, rosbag_adapter=rosbag_adapter)
+    client = _client(perception_status=status)
 
     response = client.post(
         "/commands/actions/start",
@@ -362,24 +345,6 @@ def test_powerline_overview_readiness_rejection_is_retryable():
     assert response["rejection"]["code"] == "degraded_state"
     assert response["rejection"]["retryable"] is True
     assert "at least 4 live powerline lines" in response["rejection"]["message"]
-    assert rosbag_adapter.started == []
-
-
-def test_overview_storage_fails_closed_when_recording_storage_is_critical():
-    adapter = _FakeRosbagAdapter()
-    adapter.status = lambda: {"recording": False, "owner": "unknown", "free_space_bytes": 100}
-    overview_service = _FakeOverviewService()
-    client = _client(overview_service=overview_service, rosbag_adapter=adapter)
-
-    response = client.post(
-        "/commands/actions/start",
-        headers=_headers(client),
-        json={"request_id": "overview-low-storage", "command_id": CommandId.POWERLINE_OVERVIEW_UPDATE.value},
-    ).json()
-
-    assert response["accepted"] is False
-    assert "critically low" in response["rejection"]["message"]
-    assert overview_service.requests == []
 
 
 def test_pylon_capture_and_clear_use_onboard_service_without_browser_coordinates():

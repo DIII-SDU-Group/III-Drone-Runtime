@@ -144,15 +144,25 @@ class DaemonClient:
             }
         )
 
-    def stop(self, *, cleanup: bool, select_nodes: list[str], include_dependencies: bool) -> dict:
-        return self._request(
-            {
-                "command": "stop",
-                "cleanup": cleanup,
-                "select_nodes": select_nodes,
-                "include_dependencies": include_dependencies,
-            }
-        )
+    def stop(
+        self,
+        *,
+        cleanup: bool,
+        select_nodes: list[str],
+        include_dependencies: bool,
+        reason: str | None = None,
+    ) -> dict:
+        request = {
+            "command": "stop",
+            "cleanup": cleanup,
+            "select_nodes": select_nodes,
+            "include_dependencies": include_dependencies,
+        }
+        # Recorded in the session's session.yaml by a daemon that knows it;
+        # an older daemon ignores the key.
+        if reason:
+            request["reason"] = reason
+        return self._request(request)
 
     def restart(self, *, cold: bool, select_nodes: list[str], include_dependencies: bool) -> dict:
         return self._request(

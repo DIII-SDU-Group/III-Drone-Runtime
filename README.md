@@ -96,7 +96,7 @@ cable, payload, powerline perception or overview. Its runtime accepts only an
 allowlist of commands (PX4 flight commands, mission activation, catalog and
 the `mission.proceed` intent, custom-operation activation/validate/cancel with
 `hover`, `fly_to_position` and `follow_waypoint_path`, configuration, runtime
-and rosbag). Every other
+and the rosbag listing). Every other
 command, including one added later, is rejected before its handler with
 `ErrorCode.PROFILE_RESTRICTED` and `<thing> is not available in the opti_track
 profile`. `/identity` and the system domain advertise the profile's
@@ -108,8 +108,7 @@ flags at 2 Hz and reports them, with the EKF global origin, as the vehicle's
 `external_vision` block. The mission activation preflight there requires local
 position, the EKF origin, external-vision fusion of position, height and yaw,
 and a healthy pose relay instead of GPS, overview, powerline, pylon, start
-geometry and payload evidence, and the mission recording follows the relay and
-PX4 estimate.
+geometry and payload evidence.
 
 A mission mode whose installed specification sets
 `allow_activate_when_disarmed` (read from the selected catalog entry; anything
@@ -124,3 +123,91 @@ On aircraft profiles (`real`, `opti_track`) runtime lifecycle mutations
 state showing the aircraft disarmed and landed; unknown, stale or disputed
 state refuses. `GET /clock/status` reports the onboard chrony settledness that
 gates arming and mission activation.
+
+## Flight Data
+
+All flight data on the runtime host lives in one tree per runtime profile that
+mirrors the ground computer's `flight-data/`:
+
+```
+/home/iii/ws/flight-data/<profile>/rosbags/    flight-recorder recordings
+/home/iii/ws/flight-data/<profile>/px4-logs/   PX4 flight logs (ULog)
+/home/iii/ws/flight-data/<profile>/logs/
+```
+
+The profile (`sim`, `hil`, `opti_track`, `real`) is always the runtime's own
+profile, never a setting. On the Pi `/home/iii/ws` is the workspace; in the SIM
+devcontainer it is the host checkout, so SIM data lands directly in the
+checkout's `flight-data/sim/`.
+
+- Recordings: the flight recorder records every flight by itself and reports
+  where (`artifact_root`) through its status service. The runtime lists the
+  recordings there, or in the profile's `rosbags/` while the recorder does not
+  answer, and measures free space there when the recorder does not report it
+  (`GET /rosbag/status`, `GET /rosbags`, the `storage` preflight item).
+- PX4 logs: the runtime is the only place PX4 logs are fetched from the flight
+  controller; `iii px4 log` lists and pulls the staged files. PX4 logs with
+  `SDLOG_MODE` 1, so a flight's log closes at disarm. The runtime API's PX4 log
+  stager (`api/px4_log_stager.py`) runs on the API's MAVSDK connection beside
+  the PX4 clock keeper. It downloads only while the aircraft is disarmed and
+  III is stopped (III is the only user of the Pi's Ethernet link to PX4 that a
+  download would starve). On entering that state from either side (III stops
+  while disarmed, or the aircraft disarms while III is stopped), and once on
+  (re)connecting when already in it, it back-syncs: every closed PX4 log that
+  is not staged anywhere
+  under `flight-data/*/px4-logs/` (same name and size) is downloaded, newest
+  first, one at a time (about 35 s for 30 MB), to
+  `<profile>/px4-logs/<UTC date>/<UTC start>Z.ulg`, named like
+  `iii px4 log pull`. The profile is decided by evidence: a log started since
+  this runtime first connected to PX4 is this runtime's profile; an older one
+  is the profile whose flight recordings (`*/rosbags/`, by the recording
+  directory's start time) started within the log's span, up to the next log's
+  start; no or conflicting evidence, and undated logs
+  (`undated/log_id<id>_<size>.ulg`), go to `unknown/px4-logs/`. Each decision
+  is a `px4_logs` operator event.
+- Nothing is downloaded while armed, while III is not stopped (running,
+  starting, stopping, or its state unknown), or within 10 s of either changing
+  or of connecting. Arming or III starting cancels the download and pauses the
+  backlog, which resumes on the next pass. A III start is never held up by a
+  download: its command result carries `px4_log_staging` when it cancelled one.
+  MAVSDK (v3.17.4) cannot stop a download:
+  closing the stream only stops the progress reports while its LogFiles core
+  keeps requesting the rest of the log until complete, and PX4 (v1.16) serves
+  log data armed or not. The cancelled partial file is moved to
+  `<name>.part.cancelled`, watched until PX4 stops sending, and deleted; no new
+  download starts meanwhile. A log still growing between two listings (PX4's
+  log from boot) is not taken. The stager and the clock keeper share one lock,
+  held per listing and per download, so the keeper runs between logs.
+  Failures are reported and never end the PX4 connection. Its state
+  (including `pending_count` and `staged_count`; `waiting_for_disarm` and
+  `waiting_for_iii_stop` while the gate is closed) is the rosbag domain's
+  `px4_logs` (`GET /rosbag/status`, the GUI's Flight data page).
+- Runtime logs: III's logs are kept per III session in
+  `<profile>/logs/<UTC date>/<session id>/` (`session.yaml`, `flights.txt`,
+  `journal/{runtime_api,system_daemon}.log`, `<entity>/{process,current}.log`,
+  `<entity>/ros/`). The runtime's log sources (`GET /logs/sources`, which also
+  names the `session`) are the active session's: the one the daemon reports,
+  else the newest session folder of the profile.
+
+## Automatic III Stop After A Flight
+
+Only III depends on the Pi's Ethernet link to PX4 (the runtime API's MAVSDK
+link does not count). On `real` and `opti_track` (setting
+`III_RUNTIME_AUTO_STOP_AFTER_DISARM`, see `docs/runtime-api-configuration.md`)
+the runtime (`api/iii_lifecycle.py`) stops III once a flight is over:
+
+- the aircraft disarms with no mission and no custom operation active
+  (reason `auto stop: disarmed`);
+- a mission or custom operation active at the disarm ends while the aircraft
+  stays disarmed (`auto stop: mission ended while disarmed`,
+  `auto stop: custom operation ended while disarmed`).
+
+It waits 5 s and re-checks first (still disarmed, nothing active, III still
+running), so the flight recorder closes the last recording as landed. It never
+stops while armed, while III is not running or is starting or stopping, while
+the mission or custom operation state cannot be read, or on states seen at
+startup. The stop is the operator's `runtime.stop` (same mutation gate and
+events) with the reason, which the daemon records in the session's
+`session.yaml`. Its state is the system domain's `auto_stop` (and `iii_state`),
+also in `runtime.status` (`iii system status`), with `auto_stop` operator
+events.

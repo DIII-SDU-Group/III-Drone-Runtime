@@ -1,4 +1,18 @@
-"""Runtime API log source model."""
+"""Runtime API log source model.
+
+III's logs are kept per III session (one boot of the system daemon) in the
+flight-data tree::
+
+    /home/iii/ws/flight-data/<profile>/logs/<UTC date>/<session id>/
+        session.yaml
+        flights.txt
+        journal/runtime_api.log, journal/system_daemon.log
+        <entity>/process.log, <entity>/current.log, <entity>/ros/
+
+where the session id is the session's UTC start (``YYYY-MM-DD_HH-MM-SSZ``).
+The runtime's log sources are the active session's: the one the daemon
+reports, else the newest session folder of the profile.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +20,15 @@ import asyncio
 from dataclasses import dataclass
 import os
 from pathlib import Path
-from typing import AsyncIterator
+import re
+from typing import AsyncIterator, Callable
+
+# The session's UTC start; ``_2`` and up when two started in one second.
+SESSION_ID = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}Z(_\d+)?$")
+_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+JOURNAL = "journal"
+# Not entities: the journal, and the ground computer's own logs.
+_NOT_ENTITIES = {JOURNAL, "ground"}
 
 
 @dataclass(frozen=True)
@@ -25,21 +47,127 @@ class LogSource:
         }
 
 
+@dataclass(frozen=True)
+class LogSession:
+    """An III log session folder."""
+
+    session_id: str
+    directory: Path
+
+    def as_dict(self) -> dict:
+        return {"session_id": self.session_id, "directory": str(self.directory)}
+
+
+def newest_log_session(logs_root: Path | None) -> LogSession | None:
+    """The newest ``<logs_root>/<UTC date>/<session id>/`` folder."""
+    if logs_root is None:
+        return None
+    newest: tuple[str, Path] | None = None
+    try:
+        dates = [path for path in logs_root.iterdir() if path.is_dir() and _DATE.match(path.name)]
+    except OSError:
+        return None
+    for date in sorted(dates, key=lambda path: path.name, reverse=True):
+        try:
+            sessions = [path for path in date.iterdir() if path.is_dir() and SESSION_ID.match(path.name)]
+        except OSError:
+            continue
+        for session in sessions:
+            if newest is None or _session_order(session.name) > _session_order(newest[0]):
+                newest = (session.name, session)
+        if newest is not None:
+            return LogSession(newest[0], newest[1])
+    return None
+
+
+def _session_order(session_id: str) -> tuple[str, int]:
+    stamp, _, clash = session_id.partition("Z")
+    clash = clash.lstrip("_")
+    return (stamp, int(clash) if clash.isdigit() else 1)
+
+
+def resolve_log_session(
+    *,
+    session_id: str | None,
+    session_dir: str | os.PathLike[str] | None,
+    logs_root: Path | None,
+) -> LogSession | None:
+    """The daemon's active session when it reports a readable one, else the newest."""
+    if session_dir:
+        directory = Path(session_dir)
+        if directory.is_dir():
+            return LogSession(session_id or directory.name, directory)
+    return newest_log_session(logs_root)
+
+
+def session_log_sources(session: LogSession) -> list[LogSource]:
+    """The runtime API's and daemon's journals, flights and every entity's log."""
+    root = session.directory
+    sources = [
+        LogSource("runtime_api", "III runtime API", "file", root / JOURNAL / "runtime_api.log"),
+        LogSource("daemon", "III system daemon", "file", root / JOURNAL / "system_daemon.log"),
+        LogSource("flights", "Flights in this session", "file", root / "flights.txt"),
+    ]
+    try:
+        entities = sorted(
+            path
+            for path in root.iterdir()
+            if path.is_dir() and not path.is_symlink() and path.name not in _NOT_ENTITIES
+        )
+    except OSError:
+        entities = []
+    for entity in entities:
+        current = entity / "current.log"
+        path = current if current.is_file() else entity / "process.log"
+        sources.append(LogSource(entity.name, entity.name, "entity", path))
+    return sources
+
+
 class LogSourceProvider:
-    def __init__(self, sources: list[LogSource] | None = None):
-        self._sources = sources or _discover_default_sources()
+    """Fixed sources, or those of the active log session (``session``)."""
+
+    def __init__(
+        self,
+        sources: list[LogSource] | None = None,
+        *,
+        session: Callable[[], LogSession | None] | None = None,
+    ):
+        self._fixed = sources
+        self._session = session
+
+    @property
+    def _sources(self) -> list[LogSource]:
+        if self._fixed is not None:
+            return self._fixed
+        session = self.session()
+        if session is None:
+            # No III session yet: the journals are listed without a file.
+            return [
+                LogSource("runtime_api", "III runtime API", "file"),
+                LogSource("daemon", "III system daemon", "file"),
+            ]
+        return session_log_sources(session)
+
+    def session(self) -> LogSession | None:
+        if self._session is None:
+            return None
+        try:
+            return self._session()
+        except Exception:
+            return None
 
     def list_sources(self) -> list[LogSource]:
-        ids = {source.source_id for source in self._sources}
+        sources = self._sources
+        ids = {source.source_id for source in sources}
         if "all" not in ids:
-            return [*self._sources, LogSource("all", "All logs", "aggregate")]
-        return list(self._sources)
+            return [*sources, LogSource("all", "All logs", "aggregate")]
+        return list(sources)
 
     def tail(self, source_id: str, *, lines: int = 200) -> list[dict]:
         source = self._get(source_id)
         if source.source_id == "all":
             rows = []
-            for item in self._sources:
+            for item in self.list_sources():
                 if item.source_id == "all":
                     continue
                 rows.extend(self.tail(item.source_id, lines=lines))
@@ -51,7 +179,7 @@ class LogSourceProvider:
                     f"{source.label} has no readable file-backed log configured for this runtime profile.",
                 )
             ]
-        if not source.path.exists():
+        if not source.path.is_file():
             return [self._line_row(source, f"{source.path} is not readable.")]
         return [self._line_row(source, line) for line in _tail_lines(source.path, lines)]
 
@@ -136,7 +264,7 @@ class LogSourceProvider:
     def _follow_sources(self, source_id: str) -> list[LogSource]:
         source = self._get(source_id)
         if source.source_id == "all":
-            return [item for item in self._sources if item.source_id != "all"]
+            return [item for item in self.list_sources() if item.source_id != "all"]
         return [source]
 
     def _read_lines(self, source: LogSource) -> list[str]:
@@ -200,44 +328,3 @@ def _tail_lines(path: Path, count: int, block_bytes: int = 65536) -> list[str]:
     if position > 0:
         lines = lines[1:]  # starts mid-line
     return [line.decode("utf-8", errors="replace") for line in lines[-count:]] if count > 0 else []
-
-
-def _discover_default_sources() -> list[LogSource]:
-    log_root = Path(os.environ.get("III_LOG_ROOT", "/var/log/iii"))
-    candidates = [
-        ("runtime_api", "III runtime API", _first_existing([
-            Path(os.environ.get("III_RUNTIME_API_LOG", "")),
-            log_root / "runtime_api.log",
-            log_root / "iii_runtime_api.log",
-        ])),
-        ("daemon", "III system daemon", _first_existing([
-            Path(os.environ.get("III_DAEMON_LOG", "")),
-            log_root / "iii_daemon.log",
-            log_root / "daemon.log",
-        ])),
-        ("runtime", "Runtime logs", _latest_log_file(log_root)),
-    ]
-    sources = [LogSource(source_id, label, "file", path) for source_id, label, path in candidates if path is not None]
-    if not sources:
-        sources = [
-            LogSource("daemon", "III system daemon", "journal"),
-            LogSource("runtime_api", "III runtime API", "journal"),
-        ]
-    sources.append(LogSource("all", "All logs", "aggregate"))
-    return sources
-
-
-def _first_existing(paths: list[Path]) -> Path | None:
-    for path in paths:
-        if str(path) and path.exists() and path.is_file():
-            return path
-    return None
-
-
-def _latest_log_file(root: Path) -> Path | None:
-    if not root.exists():
-        return None
-    files = [path for path in root.rglob("*.log") if path.is_file()]
-    if not files:
-        return None
-    return max(files, key=lambda path: path.stat().st_mtime)

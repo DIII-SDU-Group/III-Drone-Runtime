@@ -66,3 +66,25 @@ def test_ensure_running_starts_systemd_daemon_service(tmp_path, monkeypatch):
 
     assert calls
     assert calls[0][0][-3:] == ["systemctl", "start", "test-iii-daemon.service"]
+
+
+def test_stop_sends_a_reason_only_when_given(tmp_path, monkeypatch):
+    socket_path = tmp_path / "daemon.sock"
+    monkeypatch.setenv("III_SYSTEM_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("III_SYSTEM_DAEMON_SOCKET", str(socket_path))
+    server = socketserver.ThreadingUnixStreamServer(str(socket_path), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = DaemonClient()
+        plain = client.stop(cleanup=True, select_nodes=[], include_dependencies=False)["echo"]
+        assert "reason" not in plain
+        reasoned = client.stop(
+            cleanup=True, select_nodes=[], include_dependencies=False, reason="auto stop: disarmed"
+        )["echo"]
+        assert reasoned["reason"] == "auto stop: disarmed"
+        assert reasoned["command"] == "stop"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=1.0)

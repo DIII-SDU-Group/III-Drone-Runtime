@@ -123,10 +123,10 @@ def test_inspection_preflight_rejects_all_failed_hard_gates_with_details():
                     source="PX4 ManualControlSetpoint",
                 ),
                 InspectionPreflightItem(
-                    key="recording",
-                    label="Inspection recording",
+                    key="storage",
+                    label="Recording storage",
                     passed=False,
-                    source="rosbag recorder",
+                    source="rosbag filesystem",
                     detail="critically low storage",
                 ),
             ],
@@ -135,7 +135,7 @@ def test_inspection_preflight_rejects_all_failed_hard_gates_with_details():
 
     with pytest.raises(
         RuntimeError,
-        match="3D GPS fix: fix 2; Inspection recording: critically low storage",
+        match="3D GPS fix: fix 2; Recording storage: critically low storage",
     ):
         require_inspection_preflight(state)
 

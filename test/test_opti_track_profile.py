@@ -1,9 +1,9 @@
-"""opti_track mission activation: an external-vision preflight and recording set.
+"""opti_track mission activation: an external-vision preflight.
 
 Indoors there is no GPS fix, stored overview, powerline, pylon, start geometry
 or payload; the activation precondition instead requires local position, the
-EKF global origin, PX4 external-vision fusion and a healthy pose relay, and the
-mission recording follows the relay and PX4 estimate.
+EKF global origin, PX4 external-vision fusion and a healthy pose relay. The
+flight recorder records the flight by itself; activation starts no recording.
 """
 
 from types import SimpleNamespace
@@ -24,7 +24,6 @@ from iii_drone_contracts import (
 from iii_drone_runtime.api.app import RuntimeApiSettings, classify_operational_safety, create_app
 from iii_drone_runtime.api.clock_sync import ChronyClockMonitor
 from iii_drone_runtime.api.flight_commands import DroneAwarenessState
-from iii_drone_runtime.api.rosbag import OPTI_TRACK_RECORDING_TOPICS
 from iii_drone_runtime.api.system_adapter import RuntimeSystemAdapter
 from test_clock_sync import SYNCED
 from test_rosbag import _FakeRosbagAdapter
@@ -63,6 +62,7 @@ OPTI_TRACK_PREFLIGHT_KEYS = [
     "mission_modes",
     "battery",
     "storage",
+    "flight_recorder",
     "control_owner",
     "clock",
     "operator_link",
@@ -315,7 +315,7 @@ def test_real_profile_keeps_its_gps_and_overview_preflight():
     assert mission["latest"]["overview_rejections"]
 
 
-def test_opti_track_mission_activation_records_the_flight_basics_topic_set():
+def test_opti_track_mission_activation_requests_the_mode_and_starts_no_recording():
     rosbag = _FakeRosbagAdapter()
     modes = _ModeAdapter()
 
@@ -323,10 +323,8 @@ def test_opti_track_mission_activation_records_the_flight_basics_topic_set():
 
     assert response["accepted"] is True, response
     assert modes.requests == [("mission", MODE_KEY, 30)]
-    assert len(rosbag.started) == 1
-    # No runtime ROS node here, so no pose-relay input topic was discovered.
-    assert rosbag.started[0]["topics"] == list(OPTI_TRACK_RECORDING_TOPICS)
-    assert not any(topic.startswith(("/perception", "/payload", "/sensor")) for topic in rosbag.started[0]["topics"])
+    assert "recording" not in (response.get("result") or {})
+    assert rosbag.state["recording"] is False
 
 
 @pytest.mark.parametrize(
@@ -348,7 +346,6 @@ def test_opti_track_mission_activation_requires_healthy_external_vision(vision, 
     assert response["message"].startswith("inspection preflight failed: ")
     assert failed_label in response["message"]
     assert modes.requests == []
-    assert rosbag.started == []
 
 
 def test_perception_loss_is_not_classified_for_a_profile_without_perception():

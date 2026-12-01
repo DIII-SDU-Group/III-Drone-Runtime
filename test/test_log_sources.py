@@ -131,3 +131,143 @@ def test_tail_reads_backwards_from_the_end(tmp_path):
     short.write_text("a\nb", encoding="utf-8")
     assert _tail_lines(short, 10) == ["a", "b"]
     assert _tail_lines(short, 0) == []
+
+
+# -- the active III log session --------------------------------------------------
+
+
+def _session(root, date, session_id, entities=("mission_executor",)):
+    from pathlib import Path
+
+    directory = Path(root) / date / session_id
+    (directory / "journal").mkdir(parents=True)
+    (directory / "journal" / "runtime_api.log").write_text("api 1\napi 2\n", encoding="utf-8")
+    (directory / "journal" / "system_daemon.log").write_text("daemon 1\n", encoding="utf-8")
+    (directory / "flights.txt").write_text("flight 1\n", encoding="utf-8")
+    (directory / "session.yaml").write_text("session_id: x\n", encoding="utf-8")
+    for entity in entities:
+        (directory / entity / "ros").mkdir(parents=True)
+        (directory / entity / "process.log").write_text(f"{entity} process\n", encoding="utf-8")
+        (directory / entity / "current.log").write_text(f"{entity} current\n", encoding="utf-8")
+    return directory
+
+
+def test_the_newest_session_folder_is_found_by_date_and_start(tmp_path):
+    from iii_drone_runtime.api.logs import newest_log_session
+
+    assert newest_log_session(tmp_path / "missing") is None
+    assert newest_log_session(tmp_path) is None
+    _session(tmp_path, "2026-11-30", "2026-11-30_23-59-00Z")
+    _session(tmp_path, "2026-12-01", "2026-12-01_08-00-00Z")
+    _session(tmp_path, "2026-12-01", "2026-12-01_14-15-02Z")
+    # Two sessions started in one second: the second is "_2".
+    newest = _session(tmp_path, "2026-12-01", "2026-12-01_14-15-02Z_2")
+    (tmp_path / "2026-12-01" / "not-a-session").mkdir()
+    (tmp_path / "ground").mkdir()
+    session = newest_log_session(tmp_path)
+    assert session.session_id == "2026-12-01_14-15-02Z_2"
+    assert session.directory == newest
+
+
+def test_the_daemons_session_wins_over_the_newest_folder(tmp_path):
+    from iii_drone_runtime.api.logs import resolve_log_session
+
+    reported = _session(tmp_path, "2026-12-01", "2026-12-01_08-00-00Z")
+    _session(tmp_path, "2026-12-01", "2026-12-01_14-15-02Z")
+    session = resolve_log_session(
+        session_id="2026-12-01_08-00-00Z", session_dir=str(reported), logs_root=tmp_path
+    )
+    assert session.directory == reported
+    # A reported folder that is not there falls back to the newest one.
+    fallback = resolve_log_session(
+        session_id="gone", session_dir=str(tmp_path / "gone"), logs_root=tmp_path
+    )
+    assert fallback.session_id == "2026-12-01_14-15-02Z"
+
+
+def test_session_sources_are_the_journals_flights_and_each_entity(tmp_path):
+    from iii_drone_runtime.api.logs import LogSession
+
+    directory = _session(tmp_path, "2026-12-01", "2026-12-01_14-15-02Z", ("pose_relay", "mission_executor"))
+    (directory / "configuration_server").mkdir()
+    (directory / "configuration_server" / "process.log").write_text("cfg process\n", encoding="utf-8")
+    session = LogSession("2026-12-01_14-15-02Z", directory)
+    provider = LogSourceProvider(session=lambda: session)
+    sources = {source.source_id: source for source in provider.list_sources()}
+    assert list(sources) == [
+        "runtime_api",
+        "daemon",
+        "flights",
+        "configuration_server",
+        "mission_executor",
+        "pose_relay",
+        "all",
+    ]
+    assert sources["runtime_api"].path == directory / "journal" / "runtime_api.log"
+    assert sources["daemon"].path == directory / "journal" / "system_daemon.log"
+    assert sources["mission_executor"].path == directory / "mission_executor" / "current.log"
+    # Without a current.log the entity's process log is shown.
+    assert sources["configuration_server"].path == directory / "configuration_server" / "process.log"
+    assert [row["line"] for row in provider.tail("runtime_api", lines=1)] == ["api 2"]
+    assert [row["line"] for row in provider.tail("pose_relay", lines=5)] == ["pose_relay current"]
+    assert provider.session() == session
+
+
+def test_without_a_session_the_journals_are_listed_unreadable():
+    provider = LogSourceProvider(session=lambda: None)
+    assert [source.source_id for source in provider.list_sources()] == ["runtime_api", "daemon", "all"]
+    assert "no readable file-backed log" in provider.tail("daemon", lines=1)[0]["line"]
+
+
+def test_the_runtime_api_lists_the_active_sessions_logs(tmp_path):
+    from types import SimpleNamespace
+
+    from iii_drone_runtime.api.system_adapter import RuntimeSystemStatus
+
+    logs_root = tmp_path / "real" / "logs"
+    directory = _session(logs_root, "2026-12-01", "2026-12-01_14-15-02Z")
+
+    class _System:
+        daemon_client = SimpleNamespace()
+
+        def status(self):
+            return RuntimeSystemStatus(
+                "up", "active", "responding", True, True,
+                iii_state="running",
+                log_session_id="2026-12-01_14-15-02Z",
+                log_session_dir=str(directory),
+            )
+
+        def log_dir(self, entity_id, *, session_dir=None):
+            return str(session_dir / entity_id)
+
+    app = create_app(
+        settings=RuntimeApiSettings(
+            runtime_id="test-runtime", runtime_name="Test Runtime", profile="real",
+            flight_data_root=str(tmp_path),
+        ),
+        system_adapter=_System(),
+    )
+    client = TestClient(app)
+    payload = client.get("/logs/sources").json()
+    # Before the first lifecycle look, the newest folder of the profile.
+    assert payload["session"] == {"session_id": "2026-12-01_14-15-02Z", "directory": str(directory)}
+    app.state.observe_iii_lifecycle()
+    payload = client.get("/logs/sources").json()
+    assert payload["session"]["session_id"] == "2026-12-01_14-15-02Z"
+    assert "mission_executor" in {source["source_id"] for source in payload["sources"]}
+    tail = client.get("/logs/mission_executor/tail?lines=1").json()["lines"]
+    assert tail[0]["line"] == "mission_executor current"
+    assert client.get("/runtime/daemon/log-dir/mission_executor").json()["log_dir"] == str(
+        directory / "mission_executor"
+    )
+    system = client.get("/system/health").json()
+    assert system["log_session_id"] == "2026-12-01_14-15-02Z"
+    assert system["log_session_dir"] == str(directory)
+
+
+def test_the_flight_data_root_follows_supervisions_override(monkeypatch, tmp_path):
+    monkeypatch.delenv("III_FLIGHT_DATA_ROOT", raising=False)
+    assert RuntimeApiSettings.from_env().flight_data_root == "/home/iii/ws/flight-data"
+    monkeypatch.setenv("III_FLIGHT_DATA_ROOT", str(tmp_path))
+    assert RuntimeApiSettings.from_env().flight_data_root == str(tmp_path)

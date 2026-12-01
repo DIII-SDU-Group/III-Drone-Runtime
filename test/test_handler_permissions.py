@@ -60,19 +60,10 @@ class _FakeOverviewService:
 
 class _FakeRosbagAdapter:
     def status(self):
-        return {"recording": False, "owner": "unknown"}
-
-    def start(self, request):
-        return {"success": True, **request}
-
-    def stop(self, request):
-        return {"success": True, **request}
+        return {"recording": False}
 
     def list_recordings(self):
-        return [{"recording_id": "bag-1"}]
-
-    def download(self, recording_id):
-        return {"recording_id": recording_id, "download_supported": True}
+        return [{"recording_id": "2026-12-01/manual/2026-12-01_14-00-00Z", "date": "2026-12-01", "segment": "manual"}]
 
 
 class _FakeConfigurationServer:

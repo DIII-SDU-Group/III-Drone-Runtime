@@ -227,7 +227,7 @@ class _CountingRosbagAdapter:
 
     def status(self):
         self.status_reads += 1
-        return {"recording": False, "owner": "unknown", "free_space_bytes": 10 << 30}
+        return {"recording": False, "free_space_bytes": 10 << 30}
 
     def list_recordings(self):
         return []

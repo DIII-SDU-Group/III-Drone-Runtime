@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Protocol
 
 from iii_drone_contracts import (
     ActionStartResponse,
@@ -46,6 +46,18 @@ PX4_BASELINE_GATED_COMMANDS = {
 }
 
 
+class RuntimeLifecycleListener(Protocol):
+    """Told about every runtime lifecycle command this API runs.
+
+    ``command_started`` may return notes for the command's result (e.g. a PX4
+    log download it cancelled); ``command_finished`` follows in every case.
+    """
+
+    def command_started(self, command_id: str) -> dict[str, Any] | None: ...
+
+    def command_finished(self, command_id: str) -> None: ...
+
+
 def runtime_command_permission(command_id: str) -> str:
     if command_id in RUNTIME_READ_ONLY_COMMANDS:
         return "read_only"
@@ -71,12 +83,16 @@ class RuntimeCommandHandlers:
         mutation_gate: RuntimeMutationGate | None = None,
         configuration_controller: Any | None = None,
         px4_baseline_rejection: Callable[[], str | None] | None = None,
+        lifecycle_listener: RuntimeLifecycleListener | None = None,
+        status_extras: Callable[[], dict[str, Any]] | None = None,
     ):
+        self.status_extras = status_extras
         self.daemon_client = daemon_client
         self.event_log = event_log
         self.mutation_gate = mutation_gate
         self.configuration_controller = configuration_controller
         self.px4_baseline_rejection = px4_baseline_rejection
+        self.lifecycle_listener = lifecycle_listener
 
     def register(self, registry: DispatchRegistry) -> None:
         for command_id in sorted(
@@ -131,7 +147,11 @@ class RuntimeCommandHandlers:
                     result={"permission": permission},
                 )
 
+        notes: dict[str, Any] = {}
+        listener = self.lifecycle_listener if mutating else None
         try:
+            if listener is not None:
+                notes = listener.command_started(request.command_id) or {}
             result = self._execute(
                 request.command_id, request.parameters, request_id=request.request_id
             )
@@ -151,8 +171,11 @@ class RuntimeCommandHandlers:
                 accepted=False,
                 started=False,
                 message=str(exc),
-                result={"permission": permission},
+                result={"permission": permission, **notes},
             )
+        finally:
+            if listener is not None:
+                listener.command_finished(request.command_id)
 
         if isinstance(result, dict) and result.get("success") is False:
             reason = str(
@@ -175,7 +198,7 @@ class RuntimeCommandHandlers:
                 accepted=False,
                 started=False,
                 message=reason,
-                result={"permission": permission, "daemon": result},
+                result={"permission": permission, "daemon": result, **notes},
             )
 
         if mutating:
@@ -193,7 +216,7 @@ class RuntimeCommandHandlers:
             command_id=request.command_id,
             accepted=True,
             started=False,
-            result={"permission": permission, "daemon": result},
+            result={"permission": permission, "daemon": result, **notes},
         )
 
     def _execute(
@@ -214,10 +237,17 @@ class RuntimeCommandHandlers:
                 ),
             )
         if command_id == CommandId.RUNTIME_STOP.value:
+            stop_arguments: dict[str, Any] = {}
+            reason = parameters.get("reason")
+            if isinstance(reason, str) and reason.strip():
+                # Why the system stopped ("auto stop: disarmed", ...): the
+                # daemon records it in the session's session.yaml.
+                stop_arguments["reason"] = reason.strip()
             return self.daemon_client.stop(
                 cleanup=parameters.get("cleanup", True),
                 select_nodes=parameters.get("select_nodes", []),
                 include_dependencies=parameters.get("include_dependencies", False),
+                **stop_arguments,
             )
         if command_id == CommandId.RUNTIME_RESTART.value:
             return self.daemon_client.restart(
@@ -233,7 +263,12 @@ class RuntimeCommandHandlers:
                 include_dependencies=parameters.get("include_dependencies", False),
             )
         if command_id == CommandId.RUNTIME_STATUS.value:
-            return self._read_status_snapshot()
+            status = self._read_status_snapshot()
+            if self.status_extras is not None and isinstance(status, dict):
+                # The runtime's own view beside the daemon's (the automatic
+                # stop after disarm): what `iii system status` reads.
+                status = {**status, **self.status_extras()}
+            return status
         if command_id == CommandId.RUNTIME_LIST_ENTITIES.value:
             status = self._read_status_snapshot()
             managed_nodes = (
@@ -455,6 +490,8 @@ def register_runtime_command_handlers(
     mutation_gate: RuntimeMutationGate | None = None,
     configuration_controller: Any | None = None,
     px4_baseline_rejection: Callable[[], str | None] | None = None,
+    lifecycle_listener: RuntimeLifecycleListener | None = None,
+    status_extras: Callable[[], dict[str, Any]] | None = None,
 ) -> RuntimeCommandHandlers:
     handlers = RuntimeCommandHandlers(
         daemon_client=daemon_client,
@@ -462,6 +499,8 @@ def register_runtime_command_handlers(
         mutation_gate=mutation_gate,
         configuration_controller=configuration_controller,
         px4_baseline_rejection=px4_baseline_rejection,
+        lifecycle_listener=lifecycle_listener,
+        status_extras=status_extras,
     )
     handlers.register(registry)
     return handlers

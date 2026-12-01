@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
+from pathlib import Path
 from threading import Lock
 from time import monotonic
 from typing import Callable, Protocol
 
 from iii_drone_runtime.daemon.client import DaemonClient
+
+from .iii_lifecycle import classify_iii
 
 
 class SystemdRunner(Protocol):
@@ -77,6 +81,11 @@ class RuntimeSystemStatus:
     runtime_booted: bool | None
     system_active: bool | None
     error: str | None = None
+    # running | stopped | transition | unknown (see iii_lifecycle.classify_iii)
+    iii_state: str = "unknown"
+    # The daemon's active log session (Supervision's system status), if any.
+    log_session_id: str | None = None
+    log_session_dir: str | None = None
 
     def as_dict(self) -> dict:
         return {
@@ -86,7 +95,38 @@ class RuntimeSystemStatus:
             "runtime_booted": self.runtime_booted,
             "system_active": self.system_active,
             "error": self.error,
+            "iii_state": self.iii_state,
+            "log_session_id": self.log_session_id,
+            "log_session_dir": self.log_session_dir,
         }
+
+
+def daemon_log_session(daemon_status: dict | None) -> tuple[str | None, str | None]:
+    """The (session id, session folder) the daemon reports, if it reports one.
+
+    Supervision keeps III's logs per session under
+    ``flight-data/<profile>/logs/<UTC date>/<session id>/``; it reports the
+    active one either flat (``session_id``/``session_dir``, ``log_session_*``)
+    or as a ``session`` (``log_session``) mapping.
+    """
+    if not isinstance(daemon_status, dict):
+        return None, None
+    session_id = daemon_status.get("log_session_id") or daemon_status.get("session_id")
+    session_dir = daemon_status.get("log_session_dir") or daemon_status.get("session_dir")
+    nested = daemon_status.get("log_session") or daemon_status.get("session")
+    if isinstance(nested, dict):
+        session_id = session_id or nested.get("session_id") or nested.get("id")
+        session_dir = (
+            session_dir
+            or nested.get("session_dir")
+            or nested.get("dir")
+            or nested.get("directory")
+            or nested.get("path")
+        )
+    return (
+        str(session_id) if session_id else None,
+        str(session_dir) if session_dir else None,
+    )
 
 
 class RuntimeSystemAdapter:
@@ -122,6 +162,7 @@ class RuntimeSystemAdapter:
         if system_active is None and managed_nodes:
             system_active = all(label == "active" for label in managed_nodes.values())
 
+        session_id, session_dir = daemon_log_session(daemon_status)
         return RuntimeSystemStatus(
             api_state="up",
             daemon_systemd_state="active" if daemon_active else "inactive",
@@ -129,6 +170,12 @@ class RuntimeSystemAdapter:
             runtime_booted=daemon_status.get("booted") if daemon_status is not None else None,
             system_active=system_active,
             error=error,
+            iii_state=classify_iii(
+                daemon_status if daemon_socket_up else None,
+                daemon_unit_active=daemon_active,
+            ),
+            log_session_id=session_id,
+            log_session_dir=session_dir,
         )
 
     def start_daemon(self) -> RuntimeSystemStatus:
@@ -145,5 +192,14 @@ class RuntimeSystemAdapter:
     def list_services(self) -> list[str]:
         return self.daemon_client.list_services()
 
-    def log_dir(self, entity_id: str) -> str:
+    def log_dir(self, entity_id: str, *, session_dir: str | os.PathLike[str] | None = None) -> str:
+        """An entity's log folder in the active log session.
+
+        ``<session_dir>/<entity_id>`` when the session holds it, else the
+        folder the daemon reports.
+        """
+        if session_dir is not None and entity_id and "/" not in entity_id and entity_id not in {".", ".."}:
+            candidate = Path(session_dir) / entity_id
+            if candidate.is_dir() and not candidate.is_symlink():
+                return str(candidate)
         return self.daemon_client.log_dir(entity_id)

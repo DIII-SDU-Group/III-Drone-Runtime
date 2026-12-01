@@ -28,6 +28,7 @@ from iii_drone_contracts import (
 from .dispatch import DispatchRegistry
 from .events import RuntimeEventLog
 from .px4_clock import Px4ClockKeeper
+from .px4_log_stager import Px4LogStager
 
 
 _DEFAULT_CONNECTION_TIMEOUT_SECONDS = 12.0
@@ -237,6 +238,7 @@ class PersistentPx4CommandAdapter:
         stale_after_seconds: float = 3.0,
         connection_timeout_seconds: float = _DEFAULT_CONNECTION_TIMEOUT_SECONDS,
         clock_keeper: Px4ClockKeeper | None = None,
+        log_stager: Px4LogStager | None = None,
     ):
         if not math.isfinite(connection_timeout_seconds) or connection_timeout_seconds <= 0.0:
             raise ValueError("connection_timeout_seconds must be a positive finite value")
@@ -247,6 +249,7 @@ class PersistentPx4CommandAdapter:
         self.stale_after_seconds = stale_after_seconds
         self.connection_timeout_seconds = connection_timeout_seconds
         self.clock_keeper = clock_keeper
+        self.log_stager = log_stager
         self._system: Any | None = None
         self._monitor_task: asyncio.Task | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -496,12 +499,20 @@ class PersistentPx4CommandAdapter:
                     self._watch_telemetry(health(), "arming_checks_passed")
                 )
             )
+        # The clock keeper's shell use and the log stager's downloads take
+        # turns on the link. Both never end on their own and keep their
+        # failures to themselves, so they cannot end the connection.
+        exclusive = asyncio.Lock()
         if self.clock_keeper is not None:
-            # Never ends on its own and keeps its failures to itself, so it
-            # cannot end the connection.
             tasks.append(
                 asyncio.create_task(
-                    self.clock_keeper.run(system, lambda: self.status().armed)
+                    self.clock_keeper.run(system, lambda: self.status().armed, exclusive)
+                )
+            )
+        if self.log_stager is not None:
+            tasks.append(
+                asyncio.create_task(
+                    self.log_stager.run(system, lambda: self.status().armed, exclusive)
                 )
             )
         try:

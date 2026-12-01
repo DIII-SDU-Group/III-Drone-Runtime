@@ -66,12 +66,9 @@ FLIGHT_BASICS_COMMANDS = frozenset(
         CommandId.RUNTIME_STATUS.value,
         CommandId.RUNTIME_LIST_ENTITIES.value,
         CommandId.RUNTIME_LIST_SERVICES.value,
-        CommandId.ROSBAG_START.value,
-        CommandId.ROSBAG_STOP.value,
         CommandId.OPTI_TRACK_CALIBRATION_START.value,
         CommandId.OPTI_TRACK_CALIBRATION_CANCEL.value,
         CommandId.ROSBAG_LIST.value,
-        CommandId.ROSBAG_DOWNLOAD.value,
     }
 )
 

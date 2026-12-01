@@ -525,3 +525,170 @@ def test_parameter_cold_restart_excludes_configuration_server_and_confirms_pendi
     ]
     assert "configuration_server" not in response["result"]["daemon"]["restarted_nodes"]
     assert response["result"]["daemon"]["confirmed_pending_restart"] is False
+
+
+# -- stop reasons, lifecycle notes and the automatic stop after disarm ------------
+
+
+def test_a_stop_reason_is_passed_to_the_daemon_and_left_out_without_one():
+    daemon = _FakeDaemonClient()
+    client = _client(daemon)
+    headers = _headers(client)
+    for request_id, parameters in (
+        ("r-plain", {"cleanup": True}),
+        ("r-reason", {"cleanup": True, "reason": "auto stop: disarmed"}),
+    ):
+        response = client.post(
+            "/commands/actions/start",
+            headers=headers,
+            json={"request_id": request_id, "command_id": "runtime.stop", "parameters": parameters},
+        ).json()
+        assert response["accepted"] is True
+    stops = [call[1] for call in daemon.calls if call[0] == "stop"]
+    assert "reason" not in stops[0]
+    assert stops[1]["reason"] == "auto stop: disarmed"
+
+
+def test_runtime_status_carries_the_iii_state_and_the_auto_stop():
+    daemon = _FakeDaemonClient()
+    client = _client(daemon)
+    status = client.post(
+        "/commands/actions/start",
+        headers=_headers(client),
+        json={"request_id": "r-status", "command_id": "runtime.status"},
+    ).json()
+    daemon_result = status["result"]["daemon"]
+    assert daemon_result["booted"] is True
+    assert daemon_result["auto_stop"]["enabled"] is False  # no profile: off
+    assert daemon_result["auto_stop"]["state"] == "disabled"
+    assert daemon_result["iii_state"] in {"running", "unknown"}
+
+
+class _Listener:
+    def __init__(self, notes=None):
+        self.notes = notes
+        self.calls = []
+
+    def command_started(self, command_id):
+        self.calls.append(("started", command_id))
+        return self.notes
+
+    def command_finished(self, command_id):
+        self.calls.append(("finished", command_id))
+
+
+def _handlers(daemon, listener):
+    from iii_drone_runtime.api.events import RuntimeEventLog
+    from iii_drone_runtime.api.runtime_commands import RuntimeCommandHandlers
+
+    return RuntimeCommandHandlers(
+        daemon_client=daemon, event_log=RuntimeEventLog(), lifecycle_listener=listener
+    )
+
+
+def _request(command_id, parameters=None):
+    from iii_drone_contracts import CommandRequest
+
+    return CommandRequest(request_id=f"r-{command_id}", command_id=command_id, parameters=parameters or {})
+
+
+def test_lifecycle_commands_are_bracketed_and_a_start_reports_what_it_cancelled():
+    note = {"px4_log_staging": {"download_cancelled": True, "detail": "III start requested ..."}}
+    listener = _Listener(notes=note)
+    daemon = _FakeDaemonClient()
+    handlers = _handlers(daemon, listener)
+    response = handlers.handle(_request("runtime.start"))
+    assert response.accepted is True
+    assert response.result["px4_log_staging"]["download_cancelled"] is True
+    assert listener.calls == [("started", "runtime.start"), ("finished", "runtime.start")]
+    # Read-only commands are not lifecycle commands.
+    handlers.handle(_request("runtime.status"))
+    assert len(listener.calls) == 2
+
+
+def test_a_failing_lifecycle_command_still_finishes():
+    class _Failing(_FakeDaemonClient):
+        def start(self, **kwargs):
+            raise RuntimeError("boom")
+
+    listener = _Listener()
+    response = _handlers(_Failing(), listener).handle(_request("runtime.start"))
+    assert response.accepted is False and response.message == "boom"
+    assert listener.calls == [("started", "runtime.start"), ("finished", "runtime.start")]
+
+
+def _armed_vehicle(armed):
+    from iii_drone_contracts import TelemetryFieldState
+
+    return VehicleDomainState(
+        freshness=Freshness.FRESH,
+        source_availability=SourceAvailability.AVAILABLE,
+        armed=armed,
+        in_air=False,
+        nav_state="hold",
+        telemetry_fields={
+            "armed": TelemetryFieldState(
+                value=armed,
+                source="test",
+                freshness=Freshness.FRESH,
+                source_availability=SourceAvailability.AVAILABLE,
+            )
+        },
+    )
+
+
+def test_the_runtime_stops_iii_after_a_disarm_through_the_operators_stop(monkeypatch):
+    import time as time_module
+
+    daemon = _FakeDaemonClient()
+    vehicle = {"state": _armed_vehicle(True)}
+    mission = SimpleNamespace(mission_active=lambda: False)
+    app = create_app(
+        settings=RuntimeApiSettings(runtime_id="test-runtime", runtime_name="Test Runtime", profile="real"),
+        system_adapter=RuntimeSystemAdapter(daemon_client=daemon, systemd=_FakeSystemd()),
+        px4_state_provider=SimpleNamespace(
+            state=lambda: vehicle["state"],
+            dangerous_command_rejection_reason=lambda: None,
+        ),
+        mutation_gate=RuntimeMutationGate(
+            VehicleSafetyState(known=True, fresh=True, armed=False, in_air=False)
+        ),
+    )
+    # No grace period here; the mission executor reports no mission and no
+    # custom operation runs.
+    app.state.auto_stop._grace = 0.0
+    monkeypatch.setattr(
+        "iii_drone_runtime.api.mission_status.MissionStatusCache.mission_active",
+        lambda self: mission.mission_active(),
+    )
+    monkeypatch.setattr(
+        "iii_drone_runtime.api.operation_status.CustomOperationStatusCache.state",
+        lambda self: SimpleNamespace(
+            source_availability="available", latest={"operation_active": False}, status="custom_operation_idle"
+        ),
+    )
+    tick = app.state.observe_iii_lifecycle
+    tick()  # armed, III running
+    assert app.state.auto_stop.state().enabled is True
+    vehicle["state"] = _armed_vehicle(False)
+    tick()  # disarmed: the stop is pending (no grace here)
+    tick()  # re-checked: stop
+    deadline = time_module.monotonic() + 3.0
+    while app.state.auto_stop.state().last_result is None and time_module.monotonic() < deadline:
+        time_module.sleep(0.01)
+    stops = [call[1] for call in daemon.calls if call[0] == "stop"]
+    assert stops == [
+        {"cleanup": True, "select_nodes": [], "include_dependencies": False, "reason": "auto stop: disarmed"}
+    ]
+    state = app.state.auto_stop.state()
+    assert state.last_result == "stopped"
+    client = TestClient(app)
+    events = client.get("/events/recent").json()
+    assert any(
+        event["category"] == "auto_stop"
+        and event["message"] == "III stopped automatically after disarm (auto stop: disarmed)"
+        for event in events
+    )
+    system = client.get("/system/health").json()
+    assert system["auto_stop"]["last_result"] == "stopped"
+    assert system["iii_state"] in {"running", "unknown"}

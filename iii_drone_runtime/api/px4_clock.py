@@ -243,10 +243,21 @@ class Px4ClockKeeper:
                 f"(it was {describe_offset(offset_seconds)} of UTC; no GPS time)"
             )
 
-    async def run(self, system: Any, armed: Callable[[], bool | None]) -> None:
-        """Watch PX4's time and GPS fix and correct the clock; never returns."""
+    async def run(
+        self,
+        system: Any,
+        armed: Callable[[], bool | None],
+        exclusive: asyncio.Lock | None = None,
+    ) -> None:
+        """Watch PX4's time and GPS fix and correct the clock; never returns.
+
+        Each check holds ``exclusive``, which the PX4 log stager holds while
+        it lists and downloads logs, so their MAVLink traffic never
+        interleaves.
+        """
         if not self.enabled:
             await asyncio.Event().wait()
+        exclusive = exclusive or asyncio.Lock()
         self._shell_text = ""
         watchers = [asyncio.create_task(self._watch_shell(system))]
         gps_info = getattr(system.telemetry, "gps_info", None)
@@ -258,14 +269,15 @@ class Px4ClockKeeper:
                 await asyncio.sleep(delay)
                 delay = self._interval
                 try:
-                    await self.read_px4_offset(system)
-                    decision = self.evaluate(armed())
-                    if decision.set_clock and decision.offset_seconds is not None:
-                        await self.set_clock(system, decision.offset_seconds)
-                        # Let the shell finish echoing the set command (it
-                        # contains a date) before reading the clock back.
-                        await asyncio.sleep(1.0)
+                    async with exclusive:
                         await self.read_px4_offset(system)
+                        decision = self.evaluate(armed())
+                        if decision.set_clock and decision.offset_seconds is not None:
+                            await self.set_clock(system, decision.offset_seconds)
+                            # Let the shell finish echoing the set command (it
+                            # contains a date) before reading the clock back.
+                            await asyncio.sleep(1.0)
+                            await self.read_px4_offset(system)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # the clock is secondary to the link
