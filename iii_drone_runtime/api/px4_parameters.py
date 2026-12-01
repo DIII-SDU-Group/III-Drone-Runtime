@@ -6,6 +6,13 @@ the profile's baseline in ``deployment/px4/parameters``; otherwise the stack sta
 against a flight controller configured for something else. The baseline is
 read and written through the Runtime API's own MAVLink connection, which owns
 the Pi's MAVLink port.
+
+The selected mission's owned mode replaces PX4's internal Mission mode (the
+RC mode switch's Mission position). If that external mode ever stops
+answering, PX4 falls back to its internal Mission mode, which would fly any
+mission plan PX4 holds (one uploaded from QGroundControl). So the flight
+controller must also hold no mission plan; then the fallback is refused and
+PX4 stays in its current mode.
 """
 
 from __future__ import annotations
@@ -87,6 +94,9 @@ class Px4ParameterBaseline:
     def _read(self, names: list[str]) -> dict[str, int | float | None]:
         return self.adapter.run_blocking(lambda adapter: adapter.read_parameters(names))
 
+    def _stored_mission_items(self) -> int:
+        return self.adapter.run_blocking(lambda adapter: adapter.stored_mission_items())
+
     def state(self) -> dict[str, Any]:
         """Compare the live parameters with the baseline; never raises.
 
@@ -128,6 +138,7 @@ class Px4ParameterBaseline:
                 mismatches=differences,
                 detail=describe(differences) if differences else None,
             )
+        problems: list[str] = []
         if not state["matches"]:
             problem = (
                 f"PX4 parameters differ from the {self.profile} baseline: {state['detail']}"
@@ -135,7 +146,26 @@ class Px4ParameterBaseline:
                 else f"PX4 parameters could not be checked against the {self.profile} "
                 f"baseline: {state['detail']}"
             )
-            state["rejection"] = f"{problem}. Run `{self.apply_command}`."
+            problems.append(f"{problem}. Run `{self.apply_command}`.")
+        try:
+            items = self._stored_mission_items()
+        except Exception as exc:
+            state["stored_mission_items"] = None
+            problems.append(
+                f"PX4's stored mission plan could not be read: {exc}. Without that, "
+                "the RC switch's Mission position is not known to be safe."
+            )
+        else:
+            state["stored_mission_items"] = items
+            if items:
+                problems.append(
+                    f"PX4 holds a mission plan with {items} items. The RC switch's Mission "
+                    "position starts the selected III mission, but would fly this plan if the "
+                    "stack stopped answering. Remove it in QGroundControl (Plan view, "
+                    "remove all items, upload)."
+                )
+        if problems:
+            state["rejection"] = " ".join(problems)
         return state
 
     def rejection_reason(self) -> str | None:

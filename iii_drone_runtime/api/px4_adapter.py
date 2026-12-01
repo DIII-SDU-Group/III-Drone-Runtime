@@ -357,6 +357,12 @@ class PersistentPx4CommandAdapter:
             values[name] = value
         return values
 
+    async def stored_mission_items(self) -> int:
+        """The number of mission items PX4 holds (a plan uploaded from a ground station)."""
+        system = self._require_connected()
+        items = await asyncio.wait_for(system.mission_raw.download_mission(), timeout=15.0)
+        return len(items)
+
     async def write_parameter(self, name: str, value: int | float) -> None:
         """Set one PX4 parameter with the type of the given value."""
         param = self._require_connected().param

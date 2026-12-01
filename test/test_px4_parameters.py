@@ -29,7 +29,9 @@ MATCHING = {"UXRCE_DDS_PRT": 8888, "UXRCE_DDS_DOM_ID": 42, "EKF2_EV_DELAY": 30.0
 class _FlightController:
     """A PX4 seen through the adapter: parameters, a link, and a reboot."""
 
-    def __init__(self, parameters, *, connected=True, keeps=True):
+    def __init__(self, parameters, *, connected=True, keeps=True, mission_items=0, mission_readable=True):
+        self.mission_items = mission_items
+        self.mission_readable = mission_readable
         self.parameters = dict(parameters)
         self.connected = connected
         self.keeps = keeps
@@ -51,6 +53,11 @@ class _FlightController:
         if not self.connected:
             raise RuntimeError("PX4 command transport is not connected")
         return {name: self.parameters.get(name) for name in names}
+
+    async def stored_mission_items(self):
+        if not self.connected or not self.mission_readable:
+            raise RuntimeError("mission download timed out")
+        return self.mission_items
 
     async def write_parameter(self, name, value):
         self.writes.append((name, value))
@@ -202,3 +209,29 @@ def test_boot_proceeds_when_the_baseline_matches():
     )
     assert _handle(handlers, CommandId.RUNTIME_BOOT.value).accepted is True
     assert daemon.calls == ["boot"]
+
+
+def test_a_stored_mission_plan_is_refused_because_the_mission_switch_could_fly_it(tmp_path):
+    state = _baseline(tmp_path, _FlightController(MATCHING, mission_items=7)).state()
+    assert state["matches"] is True
+    assert state["stored_mission_items"] == 7
+    assert "holds a mission plan with 7 items" in state["rejection"]
+    assert "QGroundControl" in state["rejection"]
+
+
+def test_an_unreadable_mission_plan_is_refused(tmp_path):
+    state = _baseline(tmp_path, _FlightController(MATCHING, mission_readable=False)).state()
+    assert state["stored_mission_items"] is None
+    assert "mission plan could not be read" in state["rejection"]
+
+
+def test_no_mission_plan_and_matching_parameters_may_boot(tmp_path):
+    state = _baseline(tmp_path, _FlightController(MATCHING)).state()
+    assert state["stored_mission_items"] == 0
+    assert state["rejection"] is None
+
+
+def test_both_problems_are_named_together(tmp_path):
+    differing = dict(MATCHING, UXRCE_DDS_PRT=8889)
+    rejection = _baseline(tmp_path, _FlightController(differing, mission_items=2)).state()["rejection"]
+    assert "differ from the opti_track baseline" in rejection and "2 items" in rejection
