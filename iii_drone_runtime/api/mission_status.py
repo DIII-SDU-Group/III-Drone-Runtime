@@ -66,15 +66,6 @@ class MissionStatusCache:
                 return None
         return None
 
-    def mission_active(self) -> bool | None:
-        """Whether the executor reports a mission active; None if its status is missing or stale."""
-        message = self._latest_message
-        if message is None or self._is_stale():
-            return None
-        return bool(getattr(message, "mission_active", False)) or (
-            getattr(message, "mission_state_label", "") == "active"
-        )
-
     def mission_mode_id(self) -> int | None:
         message = self._latest_message
         if message is None:

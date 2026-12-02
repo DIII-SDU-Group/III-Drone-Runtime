@@ -170,7 +170,7 @@ def test_opti_track_still_dispatches_its_flight_basics_commands():
         CommandId.CUSTOM_OPERATION_FLY_TO_POSITION_START.value,
         {"arguments": {"frame_id": "world", "x": 0, "y": 0, "z": 1, "yaw": 0}},
     )
-    rosbags = _start(client, CommandId.ROSBAG_LIST.value)
+    flights = _start(client, CommandId.FLIGHT_DATA_LIST.value)
 
     assert validate["accepted"] is True
     assert validate["result"]["validation"]["operation"] == "hover"
@@ -178,7 +178,7 @@ def test_opti_track_still_dispatches_its_flight_basics_commands():
     assert hover["rejection"]["code"] == "forbidden"
     assert "press-and-hold" in hover["message"]
     assert fly["rejection"]["code"] == "forbidden"
-    assert rosbags["accepted"] is True
+    assert flights["accepted"] is True
 
 
 @pytest.mark.parametrize("profile", ["real", "hil", "sim"])

@@ -1,17 +1,19 @@
 import asyncio
 from dataclasses import dataclass
-import subprocess
+
 import sys
 import time
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
+import pytest
 
 from iii_drone_contracts import CommandId
 from iii_drone_runtime.api.app import RuntimeApiSettings, create_app
 from iii_drone_runtime.api.px4_adapter import (
     PersistentPx4CommandAdapter,
     default_mavsdk_system_factory,
+    px4_link_endpoint,
 )
 from iii_drone_runtime.api.state_bus import RuntimeStateBus
 from iii_drone_runtime.ros_lifecycle import RuntimeRosExecutor
@@ -132,23 +134,6 @@ class _NeverConnectSystem:
 
     def close(self):
         self.closed = True
-
-
-class _ServerOwnedSystemWithoutClose(_FakeSystem):
-    close = None
-
-    def __init__(self, process):
-        super().__init__()
-        self._server_process = process
-        self.stop_server_calls = 0
-
-    def _stop_mavsdk_server(self):
-        self.stop_server_calls += 1
-        process = self._server_process
-        if process is not None:
-            if process.poll() is None:
-                process.kill()
-            self._server_process = None
 
 
 async def _wait_for(predicate, timeout=1.0):
@@ -275,159 +260,68 @@ def test_px4_adapter_recovers_with_fresh_system_after_bounded_attempt_timeout():
     asyncio.run(scenario())
 
 
-def test_px4_adapter_stops_and_reaps_owned_mavsdk_server_without_public_close():
-    async def scenario():
-        process = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(60)"]
-        )
-        system = _ServerOwnedSystemWithoutClose(process)
-        adapter = PersistentPx4CommandAdapter(
-            endpoint="udp://test", system_factory=lambda endpoint: system
-        )
-        adapter._system = system
-        try:
-            await adapter._close_system()
-            assert system.stop_server_calls == 1
-            assert process.poll() is not None
-            assert system._server_process is None
-        finally:
-            if process.poll() is None:
-                process.kill()
-            process.wait()
+def test_default_factory_connects_to_the_shared_px4_link_without_starting_a_server(monkeypatch):
+    created = []
 
-    asyncio.run(scenario())
+    class SharedServerSystem(_FakeSystem):
+        def __init__(self, **kwargs):
+            super().__init__()
+            self.kwargs = kwargs
+            self.connect_kwargs = None
+            created.append(self)
 
+        async def connect(self, **kwargs):
+            self.connect_kwargs = kwargs
 
-def test_owned_mavsdk_server_cleanup_timeout_is_bounded_after_kill():
-    class StuckProcess:
-        def __init__(self):
-            self.wait_timeouts = []
-            self.killed = False
+        def _start_mavsdk_server(self, *args, **kwargs):
+            raise AssertionError("the Runtime API must never start its own mavsdk_server")
 
-        def poll(self):
-            return None
+    monkeypatch.setitem(sys.modules, "mavsdk", SimpleNamespace(System=SharedServerSystem))
 
-        def terminate(self):
-            pass
+    system = asyncio.run(default_mavsdk_system_factory("127.0.0.1:50051"))
 
-        def kill(self):
-            self.killed = True
-
-        def wait(self, timeout=None):
-            self.wait_timeouts.append(timeout)
-            raise subprocess.TimeoutExpired("mavsdk_server", timeout)
-
-    async def scenario():
-        process = StuckProcess()
-        system = SimpleNamespace(
-            _server_process=process,
-            _stop_mavsdk_server=lambda: None,
-        )
-        adapter = PersistentPx4CommandAdapter(
-            endpoint="udp://test", system_factory=lambda endpoint: system
-        )
-        adapter._system = system
-        try:
-            await adapter._close_system()
-        except TimeoutError as exc:
-            assert "did not exit after kill" in str(exc)
-        else:
-            raise AssertionError("stuck owned server cleanup must report timeout")
-
-        assert process.wait_timeouts == [2.0, 2.0]
-        assert process.killed is True
-        assert system._server_process is process
-
-    asyncio.run(scenario())
+    assert created == [system]
+    assert system.kwargs == {"mavsdk_server_address": "127.0.0.1", "port": 50051}
+    # No MAVLink address: connect() only opens the gRPC channel to the server.
+    assert system.connect_kwargs == {}
 
 
-def test_default_factory_cancellation_during_connect_cleans_owned_server(monkeypatch):
+def test_px4_link_endpoint_follows_the_grpc_port_environment(monkeypatch):
+    monkeypatch.delenv("III_PX4_LINK_GRPC_PORT", raising=False)
+    assert px4_link_endpoint() == "127.0.0.1:50051"
+    assert PersistentPx4CommandAdapter(enabled=False).endpoint == "127.0.0.1:50051"
+    monkeypatch.setenv("III_PX4_LINK_GRPC_PORT", "50061")
+    assert px4_link_endpoint() == "127.0.0.1:50061"
+    assert PersistentPx4CommandAdapter(enabled=False).status().endpoint == "127.0.0.1:50061"
+    monkeypatch.setenv("III_PX4_LINK_GRPC_PORT", "not-a-port")
+    with pytest.raises(ValueError):
+        px4_link_endpoint()
+
+
+def test_adapter_reconnects_to_the_shared_server_with_a_fresh_system(monkeypatch):
     async def scenario():
         started = asyncio.Event()
-        process = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(60)"]
-        )
+        addresses = []
 
-        class BlockingSystem:
-            def __init__(self, **_kwargs):
-                self._server_process = process
-                self.stop_server_calls = 0
-
-            async def connect(self, **_kwargs):
-                started.set()
-                await asyncio.Event().wait()
-
-            def _stop_mavsdk_server(self):
-                self.stop_server_calls += 1
-                if process.poll() is None:
-                    process.kill()
-                self._server_process = None
-
-        instance = BlockingSystem()
-        monkeypatch.setitem(sys.modules, "mavsdk", SimpleNamespace(System=lambda **kwargs: instance))
-        task = asyncio.create_task(default_mavsdk_system_factory("udp://test"))
-        try:
-            await asyncio.wait_for(started.wait(), timeout=1.0)
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            else:
-                raise AssertionError("factory cancellation was not propagated")
-            assert instance.stop_server_calls == 1
-            assert process.poll() is not None
-        finally:
-            if not task.done():
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-            if process.poll() is None:
-                process.kill()
-            process.wait()
-
-    asyncio.run(scenario())
-
-
-def test_adapter_bounds_default_factory_connect_and_recovers_fresh_system(monkeypatch):
-    async def scenario():
-        started = asyncio.Event()
-        first_process = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(60)"]
-        )
-        second_process = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(60)"]
-        )
-
-        class ConnectableSystem(_FakeSystem):
-            def __init__(self, process, *, block_connect):
+        class SharedServerSystem(_FakeSystem):
+            def __init__(self, *, block_connect, **kwargs):
                 super().__init__()
-                self._server_process = process
+                addresses.append(kwargs)
                 self.block_connect = block_connect
-                self.stop_server_calls = 0
 
             async def connect(self, **_kwargs):
                 if self.block_connect:
                     started.set()
                     await asyncio.Event().wait()
 
-            def _stop_mavsdk_server(self):
-                self.stop_server_calls += 1
-                process = self._server_process
-                if process is not None:
-                    if process.poll() is None:
-                        process.kill()
-                    self._server_process = None
-
-        first = ConnectableSystem(first_process, block_connect=True)
-        second = ConnectableSystem(second_process, block_connect=False)
-        systems = [first, second]
+        blocks = [True, False]
         monkeypatch.setitem(
             sys.modules,
             "mavsdk",
-            SimpleNamespace(System=lambda **_kwargs: systems.pop(0)),
+            SimpleNamespace(System=lambda **kwargs: SharedServerSystem(block_connect=blocks.pop(0), **kwargs)),
         )
         adapter = PersistentPx4CommandAdapter(
-            endpoint="udp://test",
+            endpoint="127.0.0.1:50051",
             system_factory=default_mavsdk_system_factory,
             connection_timeout_seconds=0.05,
             reconnect_backoff_seconds=0.01,
@@ -436,74 +330,11 @@ def test_adapter_bounds_default_factory_connect_and_recovers_fresh_system(monkey
             await adapter.start()
             await asyncio.wait_for(started.wait(), timeout=1.0)
             await _wait_for(lambda: adapter.status().command_available, timeout=1.0)
-            assert first.stop_server_calls == 1
-            assert first_process.poll() is not None
             assert adapter.status().reconnect_attempts >= 2
-            await adapter.stop()
-            assert second.stop_server_calls == 1
-            assert second_process.poll() is not None
+            assert addresses == [{"mavsdk_server_address": "127.0.0.1", "port": 50051}] * 2
+            await adapter.arm()
         finally:
             await adapter.stop()
-            for process in (first_process, second_process):
-                if process.poll() is None:
-                    process.kill()
-                process.wait()
-
-
-def test_default_factory_connect_failure_reaps_owned_server_and_reraises(monkeypatch):
-    async def scenario():
-        process = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(60)"]
-        )
-
-        class FailingSystem:
-            def __init__(self, **_kwargs):
-                self._server_process = process
-                self.stop_server_calls = 0
-
-            async def connect(self, **_kwargs):
-                raise RuntimeError("connect failed")
-
-            def _stop_mavsdk_server(self):
-                self.stop_server_calls += 1
-                if process.poll() is None:
-                    process.kill()
-                self._server_process = None
-
-        system = FailingSystem()
-        monkeypatch.setitem(sys.modules, "mavsdk", SimpleNamespace(System=lambda **_kwargs: system))
-        try:
-            try:
-                await default_mavsdk_system_factory("udp://test")
-            except RuntimeError as exc:
-                assert str(exc) == "connect failed"
-            else:
-                raise AssertionError("factory failure was not propagated")
-            assert system.stop_server_calls == 1
-            assert process.poll() is not None
-        finally:
-            if process.poll() is None:
-                process.kill()
-            process.wait()
-
-    asyncio.run(scenario())
-
-
-def test_owned_cleanup_does_not_stop_external_server_without_owned_process():
-    async def scenario():
-        system = _FakeSystem()
-        system._server_process = None
-        system.stop_server_calls = 0
-        system._stop_mavsdk_server = lambda: setattr(
-            system, "stop_server_calls", system.stop_server_calls + 1
-        )
-        adapter = PersistentPx4CommandAdapter(
-            endpoint="udp://external", system_factory=lambda endpoint: system
-        )
-        adapter._system = system
-        await adapter._close_system()
-        assert system.closed is True
-        assert system.stop_server_calls == 0
 
     asyncio.run(scenario())
 

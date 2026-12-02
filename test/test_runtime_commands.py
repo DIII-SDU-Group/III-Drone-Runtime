@@ -18,6 +18,8 @@ from iii_drone_runtime.api.runtime_commands import (
 from iii_drone_runtime.api.safety import RuntimeMutationGate, VehicleSafetyState
 from iii_drone_runtime.api.system_adapter import RuntimeSystemAdapter
 
+from flight_data_fakes import blocking_px4_log, daemon_flight_data
+
 
 class _FakeDaemonClient:
     def __init__(self):
@@ -527,7 +529,7 @@ def test_parameter_cold_restart_excludes_configuration_server_and_confirms_pendi
     assert response["result"]["daemon"]["confirmed_pending_restart"] is False
 
 
-# -- stop reasons, lifecycle notes and the automatic stop after disarm ------------
+# -- stop reasons, lifecycle notes and the daemon's PX4 log refusal ----------------
 
 
 def test_a_stop_reason_is_passed_to_the_daemon_and_left_out_without_one():
@@ -536,7 +538,7 @@ def test_a_stop_reason_is_passed_to_the_daemon_and_left_out_without_one():
     headers = _headers(client)
     for request_id, parameters in (
         ("r-plain", {"cleanup": True}),
-        ("r-reason", {"cleanup": True, "reason": "auto stop: disarmed"}),
+        ("r-reason", {"cleanup": True, "reason": "operator stop"}),
     ):
         response = client.post(
             "/commands/actions/start",
@@ -546,12 +548,22 @@ def test_a_stop_reason_is_passed_to_the_daemon_and_left_out_without_one():
         assert response["accepted"] is True
     stops = [call[1] for call in daemon.calls if call[0] == "stop"]
     assert "reason" not in stops[0]
-    assert stops[1]["reason"] == "auto stop: disarmed"
+    assert stops[1]["reason"] == "operator stop"
 
 
-def test_runtime_status_carries_the_iii_state_and_the_auto_stop():
-    daemon = _FakeDaemonClient()
-    client = _client(daemon)
+class _FlightDataDaemonClient(_FakeDaemonClient):
+    def flight_data_status(self):
+        return daemon_flight_data(profile="real")
+
+
+def test_runtime_status_carries_the_iii_state_and_the_daemons_flight_data():
+    daemon = _FlightDataDaemonClient()
+    app = create_app(
+        settings=RuntimeApiSettings(runtime_id="test-runtime", runtime_name="Test Runtime", profile="real"),
+        system_adapter=RuntimeSystemAdapter(daemon_client=daemon, systemd=_FakeSystemd()),
+    )
+    app.state.observe_iii_lifecycle()
+    client = TestClient(app)
     status = client.post(
         "/commands/actions/start",
         headers=_headers(client),
@@ -559,9 +571,10 @@ def test_runtime_status_carries_the_iii_state_and_the_auto_stop():
     ).json()
     daemon_result = status["result"]["daemon"]
     assert daemon_result["booted"] is True
-    assert daemon_result["auto_stop"]["enabled"] is False  # no profile: off
-    assert daemon_result["auto_stop"]["state"] == "disabled"
     assert daemon_result["iii_state"] in {"running", "unknown"}
+    # The auto stop is the daemon's: `iii system status` shows it from here.
+    assert daemon_result["flight_data"]["auto_stop"]["enabled"] is True
+    assert "auto_stop" not in daemon_result
 
 
 class _Listener:
@@ -592,18 +605,80 @@ def _request(command_id, parameters=None):
     return CommandRequest(request_id=f"r-{command_id}", command_id=command_id, parameters=parameters or {})
 
 
-def test_lifecycle_commands_are_bracketed_and_a_start_reports_what_it_cancelled():
-    note = {"px4_log_staging": {"download_cancelled": True, "detail": "III start requested ..."}}
-    listener = _Listener(notes=note)
+def test_lifecycle_commands_are_bracketed():
+    listener = _Listener(notes={"note": "x"})
     daemon = _FakeDaemonClient()
     handlers = _handlers(daemon, listener)
     response = handlers.handle(_request("runtime.start"))
     assert response.accepted is True
-    assert response.result["px4_log_staging"]["download_cancelled"] is True
+    assert response.result["note"] == "x"
     assert listener.calls == [("started", "runtime.start"), ("finished", "runtime.start")]
     # Read-only commands are not lifecycle commands.
     handlers.handle(_request("runtime.status"))
     assert len(listener.calls) == 2
+
+
+class _DownloadingDaemonClient(_FakeDaemonClient):
+    """The daemon while the log PX4 closed at the cut still downloads."""
+
+    MESSAGE = "PX4 log 2026-12-02_14-03-01Z.ulg still downloading: 40 %, about 42 s left"
+
+    def _refuse(self, command):
+        from iii_drone_runtime.daemon.client import DaemonCommandRefused
+
+        self.calls.append((command, "refused"))
+        raise DaemonCommandRefused(
+            self.MESSAGE,
+            code="PX4_LOG_DOWNLOAD_IN_PROGRESS",
+            response={"ok": False, "code": "PX4_LOG_DOWNLOAD_IN_PROGRESS", "error": self.MESSAGE, "px4_log": blocking_px4_log()},
+        )
+
+    def boot(self, profile):
+        self._refuse("boot")
+
+    def start(self, **kwargs):
+        self._refuse("start")
+
+    def restart(self, **kwargs):
+        self._refuse("restart")
+
+    def shutdown(self, **kwargs):
+        self._refuse("shutdown")
+
+
+def test_a_daemon_refusal_while_the_px4_log_downloads_is_a_clear_rejection():
+    listener = _Listener()
+    handlers = _handlers(_DownloadingDaemonClient(), listener)
+    for command_id in ("runtime.boot", "runtime.start", "runtime.restart", "runtime.shutdown"):
+        response = handlers.handle(_request(command_id))
+        assert response.accepted is False, command_id
+        assert response.message == _DownloadingDaemonClient.MESSAGE
+        assert response.rejection.code == "conflict"
+        assert response.rejection.retryable is True
+        assert response.rejection.details["daemon_code"] == "PX4_LOG_DOWNLOAD_IN_PROGRESS"
+        assert response.rejection.details["px4_log"]["file"] == "2026-12-02_14-03-01Z.ulg"
+        assert response.result["px4_log"]["blocking"] is True
+    # Every one still left the lifecycle bracket.
+    assert listener.calls.count(("started", "runtime.boot")) == listener.calls.count(("finished", "runtime.boot")) == 1
+
+
+def test_the_refusal_reaches_the_gui_and_the_cli_unchanged():
+    client = _client(_DownloadingDaemonClient())
+    browser = client.post(
+        "/commands/actions/start",
+        headers=_headers(client),
+        json={"request_id": "r-restart", "command_id": "runtime.restart"},
+    ).json()
+    cli = client.post(
+        "/cli/commands",
+        json={"request_id": "r-boot", "command_id": "runtime.boot", "parameters": {"profile": "real"}},
+    ).json()
+    for response in (browser, cli):
+        assert response["accepted"] is False
+        assert response["rejection"]["message"] == _DownloadingDaemonClient.MESSAGE
+        assert response["rejection"]["details"]["daemon_code"] == "PX4_LOG_DOWNLOAD_IN_PROGRESS"
+    events = client.get("/events/recent").json()
+    assert any(_DownloadingDaemonClient.MESSAGE in event["message"] for event in events)
 
 
 def test_a_failing_lifecycle_command_still_finishes():
@@ -615,80 +690,3 @@ def test_a_failing_lifecycle_command_still_finishes():
     response = _handlers(_Failing(), listener).handle(_request("runtime.start"))
     assert response.accepted is False and response.message == "boom"
     assert listener.calls == [("started", "runtime.start"), ("finished", "runtime.start")]
-
-
-def _armed_vehicle(armed):
-    from iii_drone_contracts import TelemetryFieldState
-
-    return VehicleDomainState(
-        freshness=Freshness.FRESH,
-        source_availability=SourceAvailability.AVAILABLE,
-        armed=armed,
-        in_air=False,
-        nav_state="hold",
-        telemetry_fields={
-            "armed": TelemetryFieldState(
-                value=armed,
-                source="test",
-                freshness=Freshness.FRESH,
-                source_availability=SourceAvailability.AVAILABLE,
-            )
-        },
-    )
-
-
-def test_the_runtime_stops_iii_after_a_disarm_through_the_operators_stop(monkeypatch):
-    import time as time_module
-
-    daemon = _FakeDaemonClient()
-    vehicle = {"state": _armed_vehicle(True)}
-    mission = SimpleNamespace(mission_active=lambda: False)
-    app = create_app(
-        settings=RuntimeApiSettings(runtime_id="test-runtime", runtime_name="Test Runtime", profile="real"),
-        system_adapter=RuntimeSystemAdapter(daemon_client=daemon, systemd=_FakeSystemd()),
-        px4_state_provider=SimpleNamespace(
-            state=lambda: vehicle["state"],
-            dangerous_command_rejection_reason=lambda: None,
-        ),
-        mutation_gate=RuntimeMutationGate(
-            VehicleSafetyState(known=True, fresh=True, armed=False, in_air=False)
-        ),
-    )
-    # No grace period here; the mission executor reports no mission and no
-    # custom operation runs.
-    app.state.auto_stop._grace = 0.0
-    monkeypatch.setattr(
-        "iii_drone_runtime.api.mission_status.MissionStatusCache.mission_active",
-        lambda self: mission.mission_active(),
-    )
-    monkeypatch.setattr(
-        "iii_drone_runtime.api.operation_status.CustomOperationStatusCache.state",
-        lambda self: SimpleNamespace(
-            source_availability="available", latest={"operation_active": False}, status="custom_operation_idle"
-        ),
-    )
-    tick = app.state.observe_iii_lifecycle
-    tick()  # armed, III running
-    assert app.state.auto_stop.state().enabled is True
-    vehicle["state"] = _armed_vehicle(False)
-    tick()  # disarmed: the stop is pending (no grace here)
-    tick()  # re-checked: stop
-    deadline = time_module.monotonic() + 3.0
-    while app.state.auto_stop.state().last_result is None and time_module.monotonic() < deadline:
-        time_module.sleep(0.01)
-    stops = [call[1] for call in daemon.calls if call[0] == "stop"]
-    assert stops == [
-        {"cleanup": True, "select_nodes": [], "include_dependencies": False, "reason": "auto stop: disarmed"}
-    ]
-    state = app.state.auto_stop.state()
-    assert state.last_result == "stopped"
-    client = TestClient(app)
-    events = client.get("/events/recent").json()
-    assert any(
-        event["category"] == "auto_stop"
-        and event["message"] == "III stopped automatically after disarm (auto stop: disarmed)"
-        for event in events
-    )
-    system = client.get("/system/health").json()
-    assert system["auto_stop"]["last_result"] == "stopped"
-    assert system["iii_state"] in {"running", "unknown"}

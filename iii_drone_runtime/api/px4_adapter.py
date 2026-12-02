@@ -1,15 +1,23 @@
-"""Persistent MAVSDK-backed PX4 command transport."""
+"""Persistent MAVSDK-backed PX4 command transport.
+
+The Runtime API is a client of the PX4 link: ``mavsdk_server`` runs as its own
+unit (``iii-px4-link.service``) on the profile's MAVLink endpoint and serves
+gRPC on ``127.0.0.1:50051`` (``III_PX4_LINK_GRPC_PORT``). It keeps running
+through Runtime API and system daemon restarts; the daemon is its other
+client (flight data, PX4 clock, PX4 log downloads). The Runtime API uses it for
+flight commands, the GUI's telemetry and PX4 parameters, and never starts a
+``mavsdk_server`` of its own.
+"""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import inspect
 import math
 import os
-import subprocess
 import threading
 from typing import Any
 
@@ -27,12 +35,38 @@ from iii_drone_contracts import (
 
 from .dispatch import DispatchRegistry
 from .events import RuntimeEventLog
-from .px4_clock import Px4ClockKeeper
-from .px4_log_stager import Px4LogStager
 
 
 _DEFAULT_CONNECTION_TIMEOUT_SECONDS = 12.0
-_MAVSDK_SERVER_REAP_TIMEOUT_SECONDS = 2.0
+PX4_LINK_GRPC_HOST = "127.0.0.1"
+PX4_LINK_GRPC_PORT = 50051
+PX4_LINK_GRPC_PORT_ENVIRONMENT = "III_PX4_LINK_GRPC_PORT"
+
+
+def px4_link_endpoint(environ: dict[str, str] | None = None) -> str:
+    """The PX4 link's gRPC address, ``127.0.0.1:<III_PX4_LINK_GRPC_PORT>``."""
+    source = os.environ if environ is None else environ
+    raw = (source.get(PX4_LINK_GRPC_PORT_ENVIRONMENT) or "").strip()
+    port = PX4_LINK_GRPC_PORT
+    if raw:
+        try:
+            port = int(raw)
+        except ValueError as exc:
+            raise ValueError(f"{PX4_LINK_GRPC_PORT_ENVIRONMENT} must be a port number, not {raw!r}") from exc
+        if not 1 <= port <= 65535:
+            raise ValueError(f"{PX4_LINK_GRPC_PORT_ENVIRONMENT} must be in [1, 65535]")
+    return f"{PX4_LINK_GRPC_HOST}:{port}"
+
+
+def _split_endpoint(endpoint: str) -> tuple[str, int]:
+    text = endpoint.strip()
+    for prefix in ("grpc://", "http://"):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+    host, separator, port = text.rpartition(":")
+    if not separator or not host:
+        return text or PX4_LINK_GRPC_HOST, PX4_LINK_GRPC_PORT
+    return host, int(port)
 
 
 def _utc_now() -> datetime:
@@ -64,8 +98,6 @@ class Px4CommandTransportStatus:
     arming_checks_passed: bool | None = None
     reconnect_attempts: int = 0
     last_error: str | None = None
-    # PX4's real-time clock as the clock keeper sees it (aircraft profiles).
-    px4_clock: dict[str, Any] | None = None
 
     @property
     def command_available(self) -> bool:
@@ -88,7 +120,6 @@ class Px4CommandTransportStatus:
             "reconnect_attempts": self.reconnect_attempts,
             "last_error": self.last_error,
             "command_available": self.command_available,
-            "px4_clock": self.px4_clock,
         }
 
     def as_vehicle_state(self) -> VehicleDomainState:
@@ -118,106 +149,31 @@ class MavsdkSystemFactoryUnavailable(RuntimeError):
 
 
 async def default_mavsdk_system_factory(endpoint: str) -> Any:
+    """A MAVSDK System on the shared PX4 link's ``mavsdk_server``.
+
+    ``endpoint`` is the server's gRPC ``host:port``. With a server address
+    MAVSDK starts no ``mavsdk_server`` of its own; ``connect()`` only opens
+    the gRPC channel. The link's system and component ids are the unit's.
+    """
     try:
         from mavsdk import System
     except ImportError as exc:
         raise MavsdkSystemFactoryUnavailable("mavsdk Python package is not installed") from exc
 
-    system_id = int(os.environ.get("III_MAVSDK_SYSTEM_ID", "255"))
-    component_id = int(os.environ.get("III_MAVSDK_COMPONENT_ID", "190"))
-    if not 1 <= system_id <= 255:
-        raise ValueError("III_MAVSDK_SYSTEM_ID must be in [1, 255]")
-    if not 1 <= component_id <= 255:
-        raise ValueError("III_MAVSDK_COMPONENT_ID must be in [1, 255]")
-    system = System(sysid=system_id, compid=component_id)
-    try:
-        await system.connect(system_address=endpoint)
-    except BaseException:
-        # MAVSDK System.connect can start its owned mavsdk_server before the
-        # connection attempt completes. The adapter cannot own the System until
-        # this factory returns, so cleanup must happen here on error/cancellation.
-        try:
-            await _close_mavsdk_system(system)
-        except BaseException:
-            pass
-        raise
+    host, port = _split_endpoint(endpoint)
+    system = System(mavsdk_server_address=host, port=port)
+    await system.connect()
     return system
 
 
-async def _reap_owned_mavsdk_server(system: Any) -> None:
-    """Stop and reap only the child process owned by this MAVSDK System."""
-    process = getattr(system, "_server_process", None)
-    if process is None:
-        return
-
-    stop_server = getattr(system, "_stop_mavsdk_server", None)
-    if callable(stop_server):
-        try:
-            result = stop_server()
-            if inspect.isawaitable(result):
-                await result
-        except Exception:
-            # Reap the captured owned Popen below even if the SDK helper fails.
-            pass
-
-    poll = getattr(process, "poll", None)
-    if not callable(poll):
-        return
-    if poll() is None:
-        terminate = getattr(process, "terminate", None)
-        if callable(terminate):
-            try:
-                terminate()
-            except ProcessLookupError:
-                pass
-
-    wait = getattr(process, "wait", None)
-    if callable(wait):
-        try:
-            await asyncio.to_thread(
-                wait, timeout=_MAVSDK_SERVER_REAP_TIMEOUT_SECONDS
-            )
-        except subprocess.TimeoutExpired:
-            kill = getattr(process, "kill", None)
-            if callable(kill):
-                try:
-                    kill()
-                except ProcessLookupError:
-                    pass
-            try:
-                await asyncio.to_thread(
-                    wait, timeout=_MAVSDK_SERVER_REAP_TIMEOUT_SECONDS
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise TimeoutError(
-                    "owned mavsdk_server did not exit after kill within "
-                    f"{_MAVSDK_SERVER_REAP_TIMEOUT_SECONDS:.1f}s"
-                ) from exc
-
-    # The SDK helper normally clears this itself. If it did not, prevent the
-    # disconnected System from retaining an already-reaped child handle.
-    if getattr(system, "_server_process", None) is process:
-        try:
-            system._server_process = None
-        except (AttributeError, TypeError):
-            pass
-
-
 async def _close_mavsdk_system(system: Any) -> None:
-    """Close fake/public transports and reap an SDK-owned server when present."""
-    close_error: BaseException | None = None
+    """Close a transport that can be closed (test doubles); a System on the
+    shared server only drops its gRPC channel, never the server."""
     close = getattr(system, "close", None)
     if callable(close):
-        try:
-            result = close()
-            if inspect.isawaitable(result):
-                await result
-        except BaseException as exc:
-            close_error = exc
-
-    await _reap_owned_mavsdk_server(system)
-    if close_error is not None:
-        raise close_error
+        result = close()
+        if inspect.isawaitable(result):
+            await result
 
 
 class PersistentPx4CommandAdapter:
@@ -231,25 +187,23 @@ class PersistentPx4CommandAdapter:
     def __init__(
         self,
         *,
-        endpoint: str = "udpin://0.0.0.0:14540",
+        endpoint: str | None = None,
         enabled: bool = True,
         system_factory: MavsdkSystemFactory | None = None,
         reconnect_backoff_seconds: float = 1.0,
         stale_after_seconds: float = 3.0,
         connection_timeout_seconds: float = _DEFAULT_CONNECTION_TIMEOUT_SECONDS,
-        clock_keeper: Px4ClockKeeper | None = None,
-        log_stager: Px4LogStager | None = None,
     ):
         if not math.isfinite(connection_timeout_seconds) or connection_timeout_seconds <= 0.0:
             raise ValueError("connection_timeout_seconds must be a positive finite value")
+        # The PX4 link's gRPC address (``iii-px4-link.service``).
+        endpoint = endpoint or px4_link_endpoint()
         self.endpoint = endpoint
         self.enabled = enabled
         self.system_factory = system_factory or default_mavsdk_system_factory
         self.reconnect_backoff_seconds = reconnect_backoff_seconds
         self.stale_after_seconds = stale_after_seconds
         self.connection_timeout_seconds = connection_timeout_seconds
-        self.clock_keeper = clock_keeper
-        self.log_stager = log_stager
         self._system: Any | None = None
         self._monitor_task: asyncio.Task | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -321,8 +275,6 @@ class PersistentPx4CommandAdapter:
                 source_availability=SourceAvailability.DEGRADED.value,
                 degraded_reason="PX4 MAVSDK telemetry is stale",
             )
-        if self.clock_keeper is not None:
-            status = replace(status, px4_clock=self.clock_keeper.state().as_dict())
         return status
 
     async def arm(self) -> Px4CommandTelemetry:
@@ -415,7 +367,7 @@ class PersistentPx4CommandAdapter:
                 self._set_status(
                     connected=False,
                     source_availability=SourceAvailability.UNAVAILABLE.value,
-                    degraded_reason="connecting to PX4 MAVSDK command transport",
+                    degraded_reason=f"connecting to the PX4 link at {self.endpoint}",
                     last_error=None,
                     increment_reconnect=True,
                 )
@@ -497,22 +449,6 @@ class PersistentPx4CommandAdapter:
             tasks.append(
                 asyncio.create_task(
                     self._watch_telemetry(health(), "arming_checks_passed")
-                )
-            )
-        # The clock keeper's shell use and the log stager's downloads take
-        # turns on the link. Both never end on their own and keep their
-        # failures to themselves, so they cannot end the connection.
-        exclusive = asyncio.Lock()
-        if self.clock_keeper is not None:
-            tasks.append(
-                asyncio.create_task(
-                    self.clock_keeper.run(system, lambda: self.status().armed, exclusive)
-                )
-            )
-        if self.log_stager is not None:
-            tasks.append(
-                asyncio.create_task(
-                    self.log_stager.run(system, lambda: self.status().armed, exclusive)
                 )
             )
         try:

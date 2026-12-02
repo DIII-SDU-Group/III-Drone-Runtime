@@ -1,0 +1,298 @@
+"""The daemon's flight data status in the Runtime API: mapping, events, gates."""
+
+from types import SimpleNamespace
+
+from fastapi.testclient import TestClient
+
+from iii_drone_contracts import CommandId, TelemetryFieldState, VehicleDomainState
+from iii_drone_contracts.envelopes import Freshness, SourceAvailability
+from iii_drone_runtime.api.app import RuntimeApiSettings, create_app
+from iii_drone_runtime.api.flight_data import FlightTree
+from iii_drone_runtime.api.flight_data_monitor import FlightDataMonitor, format_eta, px4_log_download_message
+from iii_drone_runtime.api.px4_adapter import PersistentPx4CommandAdapter
+
+from flight_data_fakes import DaemonFlightData, blocking_px4_log, daemon_flight_data, flight_data_monitor
+from test_px4_adapter import _FakeSystem
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 100.0
+
+    def __call__(self):
+        return self.now
+
+
+BLOCKING_MESSAGE = (
+    "PX4 log still downloading: 2026-12-02_14-03-01Z.ulg, 40 % of 16.0 MB, about 42 s left; "
+    "try again once it is staged"
+)
+
+
+# -- mapping ---------------------------------------------------------------------------
+
+
+def test_the_domain_carries_the_daemons_status():
+    monitor = flight_data_monitor(daemon_flight_data(px4_log=blocking_px4_log()))
+    monitor.refresh()
+
+    state = monitor.state()
+
+    assert state.source_availability == "available" and state.freshness == "fresh"
+    assert state.source_label == "system_daemon"
+    assert state.flight.id == "2026-12-02_14-02-10Z" and state.flight.cut_hold is None
+    assert state.recording.active is True and state.recording.bag_dir.endswith("/rosbag")
+    assert state.px4_link.landed_state == "on_ground"
+    assert state.px4_log.blocking is True and state.px4_log.eta_seconds == 42.0
+    assert state.auto_stop.keep_running == ["configuration_server", "tf"]
+    assert state.storage.min_free_bytes == 15_000_000_000
+
+
+def test_an_unanswering_daemon_is_an_unavailable_domain_and_goes_stale():
+    clock = _Clock()
+    reader = DaemonFlightData(error="No response from system daemon.")
+    monitor = flight_data_monitor(reader=reader, clock=clock)
+
+    assert monitor.refresh() is None
+    state = monitor.state()
+    assert state.source_availability == "unavailable"
+    assert state.error_reason == "No response from system daemon."
+    assert state.px4_log is None
+    assert monitor.cli_status() == {"available": False, "error": "No response from system daemon."}
+
+    reader.error = None
+    monitor.refresh()
+    assert monitor.state().source_availability == "available"
+    clock.now += 10.0  # no read for longer than the stale window
+    assert monitor.status() is None
+    assert monitor.state().source_availability == "unavailable"
+
+
+def test_a_newer_daemons_extra_fields_are_ignored_but_passed_to_the_cli():
+    reader = DaemonFlightData(daemon_flight_data(px4_log={"queue": ["a"]}, a_newer_part={"x": 1}))
+    monitor = flight_data_monitor(reader=reader)
+    assert monitor.cli_status()["a_newer_part"] == {"x": 1}
+    assert monitor.state().px4_log.state == "idle"
+
+
+def test_a_reply_that_is_not_an_object_is_an_error():
+    monitor = FlightDataMonitor(status_reader=lambda: ["not", "an", "object"], tree=FlightTree(root="/nonexistent"))
+    assert monitor.refresh() is None
+    assert "not an object" in monitor.error()
+    # A daemon client without the command (an older daemon client) too.
+    assert FlightDataMonitor(status_reader=None, tree=FlightTree(root="/nonexistent")).refresh() is None
+
+
+# -- gates -----------------------------------------------------------------------------
+
+
+def test_the_blocking_reason_names_the_file_progress_and_time_left():
+    assert px4_log_download_message(blocking_px4_log()) == BLOCKING_MESSAGE
+    assert px4_log_download_message({}) == "PX4 log still downloading; try again once it is staged"
+    assert format_eta(42) == "42 s" and format_eta(125) == "2 min 05 s" and format_eta(3720) == "1 h 02 min"
+    assert format_eta(None) is None and format_eta(-1) is None
+
+    reader = DaemonFlightData(daemon_flight_data(px4_log=blocking_px4_log()))
+    clock = _Clock()
+    monitor = flight_data_monitor(reader=reader, clock=clock)
+    # A gate reads the daemon itself when the status is old.
+    assert monitor.px4_log_blocking_reason() == BLOCKING_MESSAGE
+    assert reader.reads == 1
+    assert monitor.px4_log_blocking_reason() == BLOCKING_MESSAGE
+    assert reader.reads == 1  # fresh enough
+    reader.status["px4_log"]["blocking"] = False  # back-fill only
+    clock.now += 2.0
+    assert monitor.px4_log_blocking_reason() is None
+    # An unanswering daemon blocks nothing here, and is not asked at every call.
+    reader.error = "timeout"
+    clock.now += 5.0
+    assert monitor.px4_log_blocking_reason() is None
+    reads = reader.reads
+    assert monitor.px4_log_blocking_reason() is None
+    assert reader.reads == reads
+
+
+def _vehicle(armed=False, in_air=False):
+    fields = {
+        name: TelemetryFieldState(
+            value=value, source="test", freshness=Freshness.FRESH, source_availability=SourceAvailability.AVAILABLE
+        )
+        for name, value in (("armed", armed), ("in_air", in_air))
+    }
+    return VehicleDomainState(
+        freshness=Freshness.FRESH,
+        source_availability=SourceAvailability.AVAILABLE,
+        armed=armed,
+        in_air=in_air,
+        nav_state="hold",
+        telemetry_fields=fields,
+    )
+
+
+class _Baseline:
+    def __init__(self):
+        self.applied = 0
+
+    def apply(self):
+        self.applied += 1
+        return {"changed": ["MPC_XY_VEL_MAX"], "rebooted": True, "matches": True}
+
+    def state(self):
+        return {"matches": False}
+
+    def rejection_reason(self):
+        return None
+
+
+def test_the_baseline_apply_and_its_reboot_wait_for_the_newest_px4_log():
+    reader = DaemonFlightData(daemon_flight_data(px4_log=blocking_px4_log()))
+    baseline = _Baseline()
+    app = create_app(
+        settings=RuntimeApiSettings(runtime_id="t", runtime_name="T", profile="opti_track"),
+        flight_data_monitor=flight_data_monitor(reader=reader),
+        px4_parameter_baseline=baseline,
+        px4_state_provider=SimpleNamespace(state=_vehicle, dangerous_command_rejection_reason=lambda: None),
+    )
+    client = TestClient(app)
+
+    refused = client.post("/cli/px4/parameter-baseline/apply").json()
+    assert refused == {"accepted": False, "message": BLOCKING_MESSAGE, "result": {}}
+    assert baseline.applied == 0
+
+    reader.status["px4_log"] = {**blocking_px4_log(), "blocking": False}
+    app.state.flight_data.refresh()
+    accepted = client.post("/cli/px4/parameter-baseline/apply").json()
+    assert accepted["accepted"] is True and baseline.applied == 1
+
+
+def test_flight_commands_are_never_blocked_by_a_px4_log_download():
+    system = _FakeSystem()
+    adapter = PersistentPx4CommandAdapter(
+        endpoint="127.0.0.1:50051", system_factory=lambda endpoint: system, reconnect_backoff_seconds=0.01
+    )
+    reader = DaemonFlightData(daemon_flight_data(px4_log=blocking_px4_log()))
+    app = create_app(
+        settings=RuntimeApiSettings(runtime_id="t", runtime_name="T"),
+        px4_adapter=adapter,
+        flight_data_monitor=flight_data_monitor(reader=reader),
+    )
+    with TestClient(app) as client:
+        app.state.flight_data.refresh()
+        assert app.state.flight_data.px4_log_blocking_reason() == BLOCKING_MESSAGE
+        hold = client.post(
+            "/commands/actions/start",
+            json={"request_id": "px4-hold", "command_id": CommandId.PX4_HOLD.value},
+        ).json()
+    assert hold["accepted"] is True, hold
+    assert system.commands == ["hold"]
+
+
+# -- operator events ---------------------------------------------------------------------
+
+
+def _watch(status=None):
+    events = []
+    reader = DaemonFlightData(status or daemon_flight_data())
+    monitor = flight_data_monitor(reader=reader, events=events)
+    monitor.refresh()  # the baseline: no events
+    return monitor, reader, events
+
+
+def test_the_first_read_is_a_baseline_and_flights_opening_and_closing_are_events():
+    monitor, reader, events = _watch()
+    assert events == []
+    reader.status["flight"] = {**reader.status["flight"], "cut_hold": "mission"}
+    monitor.refresh()
+    reader.status["flight"] = {
+        **reader.status["flight"],
+        "id": "2026-12-02_14-12-40Z",
+        "start_reason": "cut",
+        "cut_hold": None,
+    }
+    monitor.refresh()
+    assert [(category, message) for category, message, _severity, _details in events] == [
+        ("flight_data", "Disarmed during a mission: the flight stays open until the mission ends"),
+        ("flight_data", "Flight 2026-12-02_14-02-10Z closed (not flown)"),
+        ("flight_data", "Flight 2026-12-02_14-12-40Z opened (cut)"),
+    ]
+
+
+def test_px4_log_download_changes_are_px4_logs_events():
+    monitor, reader, events = _watch()
+    reader.status["px4_log"] = blocking_px4_log()
+    monitor.refresh()
+    reader.status["px4_log"] = {
+        **blocking_px4_log(),
+        "blocking": False,
+        "state": "backfill",
+        "last_staged": {"file": "2026-12-02_14-03-01Z.ulg", "flight_id": "2026-12-02_14-02-10Z", "size": 16_000_000},
+    }
+    monitor.refresh()
+    reader.status["px4_log"] = {**reader.status["px4_log"], "last_error": "size mismatch"}
+    monitor.refresh()
+    assert [(category, severity, message) for category, message, severity, _details in events] == [
+        (
+            "px4_logs",
+            "warning",
+            "PX4 log still downloading: 2026-12-02_14-03-01Z.ulg, 40 % of 16.0 MB, about 42 s left "
+            "(boot, start, restart, shutdown and a mission start wait for it)",
+        ),
+        ("px4_logs", "info", "PX4 log 2026-12-02_14-03-01Z.ulg staged into flight 2026-12-02_14-02-10Z"),
+        ("px4_logs", "warning", "PX4 log download failed: size mismatch"),
+    ]
+
+
+def test_the_daemons_auto_stop_recording_and_link_changes_are_events():
+    monitor, reader, events = _watch()
+    reader.status["auto_stop"] = {
+        **reader.status["auto_stop"],
+        "last": {"at": "2026-12-02T14:12:40Z", "stopped": ["pl_mapper", "mission_executor"], "kept": ["tf"], "result": "stopped", "detail": None},
+    }
+    reader.status["recording"] = {**reader.status["recording"], "error": "ros2 bag record exited"}
+    reader.status["px4_link"] = {**reader.status["px4_link"], "connected": False, "error": "no heartbeat"}
+    monitor.refresh()
+    monitor.refresh()  # nothing new
+    by_category = {category: (message, severity, details) for category, message, severity, details in events}
+    assert len(events) == 3
+    message, severity, details = by_category["auto_stop"]
+    assert message == "Auto stop after the flight (stopped): stopped pl_mapper, mission_executor; kept tf"
+    assert severity == "info" and details["kept"] == ["tf"]
+    assert by_category["recording"][:2] == ("Recording error: ros2 bag record exited", "warning")
+    assert by_category["px4_link"][:2] == ("The daemon lost the PX4 link: no heartbeat", "warning")
+
+
+def test_losing_and_regaining_the_daemon_are_events_once():
+    monitor, reader, events = _watch()
+    reader.error = "No response from system daemon."
+    monitor.refresh()
+    monitor.refresh()
+    reader.error = None
+    monitor.refresh()
+    assert [message for _category, message, _severity, _details in events] == [
+        "Flight data status unavailable: No response from system daemon.",
+        "Flight data status available again",
+    ]
+
+
+def test_the_lifecycle_tick_publishes_the_flight_data_domain_and_its_events():
+    reader = DaemonFlightData(daemon_flight_data(profile="real"))
+    app = create_app(
+        settings=RuntimeApiSettings(runtime_id="t", runtime_name="T", profile="real"),
+        flight_data_monitor=flight_data_monitor(reader=reader),
+    )
+    client = TestClient(app)
+    app.state.observe_iii_lifecycle()
+    reader.status["auto_stop"] = {
+        **reader.status["auto_stop"],
+        "last": {"at": "2026-12-02T14:12:40Z", "stopped": ["pl_mapper"], "kept": ["tf"], "result": "stopped"},
+    }
+    app.state.observe_iii_lifecycle()
+
+    events = client.get("/events/recent").json()
+    assert any(event["category"] == "auto_stop" and "stopped pl_mapper" in event["message"] for event in events)
+    with client.websocket_connect("/ws") as websocket:
+        snapshot = websocket.receive_json()["payload"]
+    assert snapshot["flight_data"]["auto_stop"]["last"]["kept"] == ["tf"]
+    assert "rosbag" not in snapshot
+    # The system domain no longer carries an auto stop of the runtime's own.
+    assert "auto_stop" not in client.get("/system/health").json()

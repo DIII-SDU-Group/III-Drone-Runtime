@@ -26,7 +26,7 @@ from iii_drone_runtime.api.clock_sync import ChronyClockMonitor
 from iii_drone_runtime.api.flight_commands import DroneAwarenessState
 from iii_drone_runtime.api.system_adapter import RuntimeSystemAdapter
 from test_clock_sync import SYNCED
-from test_rosbag import _FakeRosbagAdapter
+from flight_data_fakes import DaemonFlightData, blocking_px4_log, daemon_flight_data, flight_data_monitor
 from test_runtime_commands import _FakeDaemonClient, _FakeSystemd
 
 
@@ -232,7 +232,7 @@ class _ModeAdapter:
 def _client(
     profile="opti_track",
     vision=None,
-    rosbag=None,
+    flight_data=None,
     mode_adapter=None,
     *,
     vehicle=None,
@@ -252,7 +252,7 @@ def _client(
             configuration_adapter=SimpleNamespace(
                 manifest_parameter_values=lambda names: {name: 14.0 for name in names}
             ),
-            rosbag_adapter=rosbag or _FakeRosbagAdapter(),
+            flight_data_monitor=flight_data or flight_data_monitor(),
             clock_monitor=ChronyClockMonitor(enabled=True, tracking=lambda: SYNCED),
             control_mode_adapter=mode_adapter or _ModeAdapter(),
         )
@@ -316,15 +316,27 @@ def test_real_profile_keeps_its_gps_and_overview_preflight():
 
 
 def test_opti_track_mission_activation_requests_the_mode_and_starts_no_recording():
-    rosbag = _FakeRosbagAdapter()
     modes = _ModeAdapter()
 
-    response = _activate(_client(rosbag=rosbag, mode_adapter=modes))
+    response = _activate(_client(mode_adapter=modes))
 
     assert response["accepted"] is True, response
     assert modes.requests == [("mission", MODE_KEY, 30)]
     assert "recording" not in (response.get("result") or {})
-    assert rosbag.state["recording"] is False
+
+
+def test_opti_track_mission_activation_waits_for_the_newest_px4_log():
+    modes = _ModeAdapter()
+    reader = DaemonFlightData(daemon_flight_data(px4_log=blocking_px4_log()))
+
+    response = _activate(_client(mode_adapter=modes, flight_data=flight_data_monitor(reader=reader)))
+
+    assert response["accepted"] is False
+    assert response["message"].startswith("PX4 log still downloading: 2026-12-02_14-03-01Z.ulg, 40 % of 16.0 MB, about 42 s left")
+    assert modes.requests == []
+    # The back-fill of older logs never blocks.
+    reader.status["px4_log"] = {**blocking_px4_log(), "blocking": False}
+    assert _activate(_client(mode_adapter=modes, flight_data=flight_data_monitor(reader=reader)))["accepted"] is True
 
 
 @pytest.mark.parametrize(
@@ -337,10 +349,9 @@ def test_opti_track_mission_activation_requests_the_mode_and_starts_no_recording
     ],
 )
 def test_opti_track_mission_activation_requires_healthy_external_vision(vision, failed_label):
-    rosbag = _FakeRosbagAdapter()
     modes = _ModeAdapter()
 
-    response = _activate(_client(vision=vision, rosbag=rosbag, mode_adapter=modes))
+    response = _activate(_client(vision=vision, mode_adapter=modes))
 
     assert response["accepted"] is False
     assert response["message"].startswith("inspection preflight failed: ")

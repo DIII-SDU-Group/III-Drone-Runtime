@@ -269,7 +269,6 @@ def test_subsystem_health_aggregates_supervised_processes():
                 _process("trajectory_generator"),
                 _process("tf"),
                 _process("mission_executor"),
-                _process("rosbag_recorder"),
             ],
         )
     )

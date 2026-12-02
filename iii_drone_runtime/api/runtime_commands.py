@@ -8,10 +8,14 @@ from typing import Any, Protocol
 from iii_drone_contracts import (
     ActionStartResponse,
     CommandId,
+    CommandRejection,
     CommandRequest,
+    ErrorCode,
     EventSource,
     HandlerPermission,
 )
+
+from ..daemon.client import DaemonCommandRefused
 
 from .dispatch import DispatchRegistry
 from .events import RuntimeEventLog
@@ -49,8 +53,8 @@ PX4_BASELINE_GATED_COMMANDS = {
 class RuntimeLifecycleListener(Protocol):
     """Told about every runtime lifecycle command this API runs.
 
-    ``command_started`` may return notes for the command's result (e.g. a PX4
-    log download it cancelled); ``command_finished`` follows in every case.
+    ``command_started`` may return notes for the command's result;
+    ``command_finished`` follows in every case.
     """
 
     def command_started(self, command_id: str) -> dict[str, Any] | None: ...
@@ -155,6 +159,36 @@ class RuntimeCommandHandlers:
             result = self._execute(
                 request.command_id, request.parameters, request_id=request.request_id
             )
+        except DaemonCommandRefused as exc:
+            # The daemon refuses boot, start, restart and shutdown while the
+            # newest PX4 log downloads; its message names the file, the
+            # progress and the time left.
+            self.event_log.record_command_decision(
+                command_id=request.command_id,
+                request_id=request.request_id,
+                accepted=False,
+                reason=str(exc),
+                source=EventSource.RUNTIME,
+                client_label=request.client_label,
+                mutating=mutating,
+                details=exc.details(),
+            )
+            return ActionStartResponse(
+                request_id=request.request_id,
+                command_id=request.command_id,
+                accepted=False,
+                started=False,
+                message=str(exc),
+                rejection=CommandRejection(
+                    code=ErrorCode.CONFLICT,
+                    message=str(exc),
+                    request_id=request.request_id,
+                    command_id=request.command_id,
+                    details=exc.details(),
+                    retryable=True,
+                ),
+                result={"permission": permission, **exc.details(), **notes},
+            )
         except Exception as exc:
             self.event_log.record_command_decision(
                 command_id=request.command_id,
@@ -240,8 +274,7 @@ class RuntimeCommandHandlers:
             stop_arguments: dict[str, Any] = {}
             reason = parameters.get("reason")
             if isinstance(reason, str) and reason.strip():
-                # Why the system stopped ("auto stop: disarmed", ...): the
-                # daemon records it in the session's session.yaml.
+                # Why the system stopped: the daemon logs it.
                 stop_arguments["reason"] = reason.strip()
             return self.daemon_client.stop(
                 cleanup=parameters.get("cleanup", True),
@@ -265,9 +298,10 @@ class RuntimeCommandHandlers:
         if command_id == CommandId.RUNTIME_STATUS.value:
             status = self._read_status_snapshot()
             if self.status_extras is not None and isinstance(status, dict):
-                # The runtime's own view beside the daemon's (the automatic
-                # stop after disarm): what `iii system status` reads.
-                status = {**status, **self.status_extras()}
+                # The runtime's own view beside the daemon's (III's state):
+                # what `iii system status` reads.
+                # The daemon's own reply wins where both carry a key.
+                status = {**self.status_extras(), **status}
             return status
         if command_id == CommandId.RUNTIME_LIST_ENTITIES.value:
             status = self._read_status_snapshot()

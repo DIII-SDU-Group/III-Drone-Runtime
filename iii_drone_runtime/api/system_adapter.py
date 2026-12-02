@@ -11,7 +11,7 @@ from typing import Callable, Protocol
 
 from iii_drone_runtime.daemon.client import DaemonClient
 
-from .iii_lifecycle import classify_iii
+from .iii_state import classify_iii
 
 
 class SystemdRunner(Protocol):
@@ -81,7 +81,7 @@ class RuntimeSystemStatus:
     runtime_booted: bool | None
     system_active: bool | None
     error: str | None = None
-    # running | stopped | transition | unknown (see iii_lifecycle.classify_iii)
+    # running | stopped | transition | unknown (see iii_state.classify_iii)
     iii_state: str = "unknown"
     # The daemon's active log session (Supervision's system status), if any.
     log_session_id: str | None = None

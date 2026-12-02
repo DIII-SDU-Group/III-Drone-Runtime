@@ -21,7 +21,6 @@ OPERATOR_SUBSYSTEM_MEMBERS = {
         "mission_executor",
         "powerline_overview_provider",
         "pylon_overview_provider",
-        "rosbag_recorder",
         "custom_operation",
     ),
     "payload": ("payload", "charger_gripper"),

@@ -20,7 +20,7 @@ def test_runtime_api_settings_reads_complete_environment(monkeypatch):
     monkeypatch.setenv("III_RUNTIME_API_SYSTEM_ID", "drone-1")
     monkeypatch.setenv("III_RUNTIME_API_HEARTBEAT_INTERVAL_SEC", "3")
     monkeypatch.setenv("III_RUNTIME_API_SESSION_LEASE_TIMEOUT_SEC", "11")
-    monkeypatch.setenv("III_RUNTIME_API_PX4_MAVLINK_ENDPOINT", "udp://:14550")
+    monkeypatch.setenv("III_PX4_LINK_GRPC_PORT", "50061")
     monkeypatch.setenv("III_RUNTIME_API_PX4_SYSTEM_ID", "8")
     monkeypatch.setenv("III_RUNTIME_API_PX4_ENABLED", "0")
     monkeypatch.setenv("III_RUNTIME_API_LOG_DIR", "/var/log/iii-runtime-api")
@@ -38,7 +38,8 @@ def test_runtime_api_settings_reads_complete_environment(monkeypatch):
     assert settings.system_id == "drone-1"
     assert settings.heartbeat_interval_seconds == 3
     assert settings.lease_timeout_seconds == 11
-    assert settings.px4_mavlink_endpoint == "udp://:14550"
+    # A client of the PX4 link (iii-px4-link.service), never its own server.
+    assert settings.px4_link_endpoint == "127.0.0.1:50061"
     assert settings.px4_system_id == 8
     assert settings.px4_command_transport_enabled is False
     assert settings.log_dir == "/var/log/iii-runtime-api"

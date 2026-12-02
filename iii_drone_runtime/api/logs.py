@@ -1,17 +1,14 @@
 """Runtime API log source model.
 
-III's logs are kept per III session (one boot of the system daemon) in the
-flight-data tree::
+III's logs are kept per flight in the flight data tree (the system daemon
+switches them at each cut)::
 
-    /home/iii/ws/flight-data/<profile>/logs/<UTC date>/<session id>/
-        session.yaml
-        flights.txt
+    /home/iii/ws/flight-data/<profile>/<UTC date>/<flight id>/logs/
+        <node>/output.log           each III node's output during the flight
         journal/runtime_api.log, journal/system_daemon.log
-        <entity>/process.log, <entity>/current.log, <entity>/ros/
 
-where the session id is the session's UTC start (``YYYY-MM-DD_HH-MM-SSZ``).
-The runtime's log sources are the active session's: the one the daemon
-reports, else the newest session folder of the profile.
+The runtime's log sources are the open flight's: the one the daemon reports,
+else the newest flight folder of the profile.
 """
 
 from __future__ import annotations
@@ -23,12 +20,15 @@ from pathlib import Path
 import re
 from typing import AsyncIterator, Callable
 
-# The session's UTC start; ``_2`` and up when two started in one second.
+# The flight's UTC start; ``_2`` and up when two started in one second.
 SESSION_ID = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}Z(_\d+)?$")
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+LOGS = "logs"
 JOURNAL = "journal"
 # Not entities: the journal, and the ground computer's own logs.
 _NOT_ENTITIES = {JOURNAL, "ground"}
+# A node's captured output in the flight; older trees used current.log.
+_ENTITY_LOG_FILES = ("output.log", "current.log", "process.log")
 
 
 @dataclass(frozen=True)
@@ -49,7 +49,7 @@ class LogSource:
 
 @dataclass(frozen=True)
 class LogSession:
-    """An III log session folder."""
+    """The logs folder of a flight (``session_id`` is the flight id)."""
 
     session_id: str
     directory: Path
@@ -58,25 +58,22 @@ class LogSession:
         return {"session_id": self.session_id, "directory": str(self.directory)}
 
 
-def newest_log_session(logs_root: Path | None) -> LogSession | None:
-    """The newest ``<logs_root>/<UTC date>/<session id>/`` folder."""
-    if logs_root is None:
+def newest_log_session(profile_root: Path | None) -> LogSession | None:
+    """The newest flight's ``logs/`` under ``<profile_root>/<UTC date>/<flight id>/``."""
+    if profile_root is None:
         return None
-    newest: tuple[str, Path] | None = None
     try:
-        dates = [path for path in logs_root.iterdir() if path.is_dir() and _DATE.match(path.name)]
+        dates = [path for path in profile_root.iterdir() if path.is_dir() and _DATE.match(path.name)]
     except OSError:
         return None
     for date in sorted(dates, key=lambda path: path.name, reverse=True):
         try:
-            sessions = [path for path in date.iterdir() if path.is_dir() and SESSION_ID.match(path.name)]
+            flights = [path for path in date.iterdir() if path.is_dir() and SESSION_ID.match(path.name)]
         except OSError:
             continue
-        for session in sessions:
-            if newest is None or _session_order(session.name) > _session_order(newest[0]):
-                newest = (session.name, session)
-        if newest is not None:
-            return LogSession(newest[0], newest[1])
+        if flights:
+            newest = max(flights, key=lambda path: _session_order(path.name))
+            return LogSession(newest.name, newest / LOGS)
     return None
 
 
@@ -90,23 +87,22 @@ def resolve_log_session(
     *,
     session_id: str | None,
     session_dir: str | os.PathLike[str] | None,
-    logs_root: Path | None,
+    profile_root: Path | None,
 ) -> LogSession | None:
-    """The daemon's active session when it reports a readable one, else the newest."""
+    """The daemon's open flight's logs when readable, else the newest flight's."""
     if session_dir:
         directory = Path(session_dir)
         if directory.is_dir():
-            return LogSession(session_id or directory.name, directory)
-    return newest_log_session(logs_root)
+            return LogSession(session_id or directory.parent.name, directory)
+    return newest_log_session(profile_root)
 
 
 def session_log_sources(session: LogSession) -> list[LogSource]:
-    """The runtime API's and daemon's journals, flights and every entity's log."""
+    """The runtime API's and daemon's journals and every node's output."""
     root = session.directory
     sources = [
         LogSource("runtime_api", "III runtime API", "file", root / JOURNAL / "runtime_api.log"),
         LogSource("daemon", "III system daemon", "file", root / JOURNAL / "system_daemon.log"),
-        LogSource("flights", "Flights in this session", "file", root / "flights.txt"),
     ]
     try:
         entities = sorted(
@@ -117,8 +113,10 @@ def session_log_sources(session: LogSession) -> list[LogSource]:
     except OSError:
         entities = []
     for entity in entities:
-        current = entity / "current.log"
-        path = current if current.is_file() else entity / "process.log"
+        path = next(
+            (entity / name for name in _ENTITY_LOG_FILES if (entity / name).is_file()),
+            entity / _ENTITY_LOG_FILES[0],
+        )
         sources.append(LogSource(entity.name, entity.name, "entity", path))
     return sources
 
@@ -141,7 +139,7 @@ class LogSourceProvider:
             return self._fixed
         session = self.session()
         if session is None:
-            # No III session yet: the journals are listed without a file.
+            # No flight yet: the journals are listed without a file.
             return [
                 LogSource("runtime_api", "III runtime API", "file"),
                 LogSource("daemon", "III system daemon", "file"),
@@ -199,9 +197,12 @@ class LogSourceProvider:
                     f"{directory} is not a readable log directory.",
                 )
             ]
-        current = directory / "current.log"
+        current = next(
+            (directory / name for name in _ENTITY_LOG_FILES if (directory / name).is_file()),
+            None,
+        )
         candidates = [path for path in directory.rglob("*.log") if path.is_file()]
-        selected = current if current.is_file() else (
+        selected = current if current is not None else (
             max(candidates, key=lambda path: path.stat().st_mtime)
             if candidates
             else None

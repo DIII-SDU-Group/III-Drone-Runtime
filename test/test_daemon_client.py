@@ -3,7 +3,7 @@ import socketserver
 import threading
 from types import SimpleNamespace
 
-from iii_drone_runtime.daemon.client import DaemonClient
+from iii_drone_runtime.daemon.client import DaemonClient, DaemonCommandRefused
 
 
 class _Handler(socketserver.StreamRequestHandler):
@@ -84,6 +84,47 @@ def test_stop_sends_a_reason_only_when_given(tmp_path, monkeypatch):
         )["echo"]
         assert reasoned["reason"] == "auto stop: disarmed"
         assert reasoned["command"] == "stop"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=1.0)
+
+
+class _FlightDataHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        request = json.loads(self.rfile.readline().decode("utf-8"))
+        if request["command"] == "flight_data_status":
+            response = {"ok": True, "result": {"root": "/r", "profile": "opti_track", "flight": None}}
+        else:
+            response = {
+                "ok": False,
+                "code": "PX4_LOG_DOWNLOAD_IN_PROGRESS",
+                "error": "PX4 log 2026-12-02_14-03-01Z.ulg still downloading: 40 %, about 42 s left",
+                "px4_log": {"blocking": True, "file": "2026-12-02_14-03-01Z.ulg", "progress": 0.4},
+            }
+        self.wfile.write((json.dumps(response) + "\n").encode("utf-8"))
+
+
+def test_flight_data_status_and_a_coded_refusal(tmp_path, monkeypatch):
+    socket_path = tmp_path / "daemon.sock"
+    monkeypatch.setenv("III_SYSTEM_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("III_SYSTEM_DAEMON_SOCKET", str(socket_path))
+    server = socketserver.ThreadingUnixStreamServer(str(socket_path), _FlightDataHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = DaemonClient()
+        assert client.flight_data_status() == {"root": "/r", "profile": "opti_track", "flight": None}
+        try:
+            client.restart(cold=False, select_nodes=[], include_dependencies=False)
+        except DaemonCommandRefused as exc:
+            assert isinstance(exc, RuntimeError)
+            assert exc.code == "PX4_LOG_DOWNLOAD_IN_PROGRESS"
+            assert "42 s left" in str(exc)
+            assert exc.px4_log["file"] == "2026-12-02_14-03-01Z.ulg"
+            assert exc.details() == {"daemon_code": "PX4_LOG_DOWNLOAD_IN_PROGRESS", "px4_log": exc.px4_log}
+        else:
+            raise AssertionError("a coded refusal must raise DaemonCommandRefused")
     finally:
         server.shutdown()
         server.server_close()

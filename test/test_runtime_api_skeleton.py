@@ -6,7 +6,10 @@ from iii_drone_runtime.api.app import RuntimeApiSettings, create_app
 from iii_drone_runtime.api.mission_status import MissionStatusCache
 from iii_drone_runtime.api.px4_state import FusedPx4StateProvider
 from iii_drone_runtime.api.system_adapter import RuntimeSystemStatus
+from iii_drone_runtime.api.flight_data import FlightTree
+from iii_drone_runtime.api.flight_data_monitor import FlightDataMonitor
 from test_px4_state import _FakeCommandAdapter, _command_status
+from flight_data_fakes import DaemonFlightData, blocking_px4_log, daemon_flight_data, flight_data_monitor
 
 
 def _client() -> TestClient:
@@ -98,7 +101,8 @@ def test_detailed_state_and_logs_are_available_to_the_developer():
         "/payload/status",
         "/perception/status",
         "/powerline/status",
-        "/rosbag/status",
+        "/flight-data/status",
+        "/flight-data/flights",
         "/configuration/status",
         "/vehicle/status",
         "/control/status",
@@ -150,6 +154,12 @@ def test_cli_endpoints_and_openapi_schema():
     vehicle = client.get("/cli/vehicle/status")
     assert vehicle.status_code == 200
     assert vehicle.json()["armed"] is None
+
+    # No daemon here: the CLI's flight data gate learns why.
+    flight_data = client.get("/cli/flight-data/status")
+    assert flight_data.status_code == 200
+    assert flight_data.json()["available"] is False
+    assert flight_data.json()["error"]
 
     openapi = client.get("/openapi.json")
     assert openapi.status_code == 200
@@ -221,20 +231,23 @@ def test_mission_status_reconciles_system_running_from_live_adapter_without_heal
     assert "system is not running" in stopped_again.json()["latest"]["activation_rejections"]
 
 
-class _CountingRosbagAdapter:
-    def __init__(self):
+class _CountingFlightDataMonitor(FlightDataMonitor):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
         self.status_reads = 0
 
-    def status(self):
-        self.status_reads += 1
-        return {"recording": False, "free_space_bytes": 10 << 30}
-
-    def list_recordings(self):
-        return []
+    def status(self, **kwargs):
+        # The mission preflight's reads (the only ones with a max age).
+        if "max_age_seconds" in kwargs:
+            self.status_reads += 1
+        return super().status(**kwargs)
 
 
 def test_state_refresh_builds_the_mission_state_once():
-    rosbag = _CountingRosbagAdapter()
+    flight_data = _CountingFlightDataMonitor(
+        status_reader=DaemonFlightData(daemon_flight_data(profile="sim")),
+        tree=FlightTree(root="/nonexistent", profile="sim"),
+    )
     client = TestClient(
         create_app(
             RuntimeApiSettings(
@@ -242,17 +255,44 @@ def test_state_refresh_builds_the_mission_state_once():
                 runtime_name="Test Runtime",
                 profile="sim",
             ),
-            rosbag_adapter=rosbag,
+            flight_data_monitor=flight_data,
         )
     )
 
     with client.websocket_connect("/ws") as websocket:
         websocket.receive_json()
     # Every permission gate shares the refresh's one mission state: one
-    # recorder status read for it and one for the recorder domain.
-    assert rosbag.status_reads == 2
+    # flight data read for its preflight.
+    assert flight_data.status_reads == 1
 
     client.get("/mission/status")
     client.get("/mission/status")
     # Reads outside a refresh still build their own state.
-    assert rosbag.status_reads == 4
+    assert flight_data.status_reads == 3
+
+
+def test_cli_flight_data_status_is_the_daemons_object_as_is():
+    reader = DaemonFlightData(daemon_flight_data(profile="opti_track", a_newer_field={"x": 1}))
+    client = TestClient(
+        create_app(
+            RuntimeApiSettings(runtime_id="test-runtime", runtime_name="Test Runtime", profile="opti_track"),
+            flight_data_monitor=flight_data_monitor(reader=reader),
+        )
+    )
+
+    payload = client.get("/cli/flight-data/status").json()
+    assert payload == reader.status
+    assert payload["px4_log"]["blocking"] is False
+
+    reader.status["px4_log"] = blocking_px4_log()
+    assert client.get("/cli/flight-data/status").json()["px4_log"]["blocking"] is True
+
+    reader.error = "No response from system daemon."
+    assert client.get("/cli/flight-data/status").json() == {
+        "available": False,
+        "error": "No response from system daemon.",
+    }
+    schema = client.get("/openapi.json").json()
+    assert "/cli/flight-data/status" in schema["paths"]
+    assert "/flight-data/flights/{flight_id}/timeline" in schema["paths"]
+    assert "/rosbag/status" not in schema["paths"] and "/rosbags" not in schema["paths"]

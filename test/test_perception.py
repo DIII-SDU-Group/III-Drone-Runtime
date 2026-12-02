@@ -11,6 +11,8 @@ from iii_drone_runtime.api.mission_status import MissionStatusCache
 from iii_drone_runtime.api.operation_status import CustomOperationStatusCache
 from iii_drone_runtime.api.perception import PerceptionStatusCache, RosPowerlineOverviewServiceAdapter
 
+from flight_data_fakes import flight_data_monitor
+
 
 class _FakePLMapperService:
     def __init__(self):
@@ -47,14 +49,6 @@ class _FakePylonService:
     def clear(self):
         self.clear_count += 1
         return {"success": True, "stored_pylon_overview": {"frame_id": "world", "pylons": []}}
-
-
-class _FakeRosbagAdapter:
-    def status(self):
-        return {"recording": False, "free_space_bytes": 10 << 30}
-
-    def list_recordings(self):
-        return []
 
 
 def test_ros_service_adapter_waits_for_existing_executor_without_spinning_node():
@@ -180,7 +174,7 @@ def _perception_status():
     return cache
 
 
-def _client(*, mission_active=False, operation_active=False, perception_status=None, pl_service=None, overview_service=None, pylon_service=None, px4_state_provider=None, rosbag_adapter=None):
+def _client(*, mission_active=False, operation_active=False, perception_status=None, pl_service=None, overview_service=None, pylon_service=None, px4_state_provider=None, flight_data=None):
     return TestClient(
         create_app(
             settings=RuntimeApiSettings(
@@ -194,7 +188,7 @@ def _client(*, mission_active=False, operation_active=False, perception_status=N
             powerline_overview_service=overview_service or _FakeOverviewService(),
             pylon_overview_service=pylon_service or _FakePylonService(),
             px4_state_provider=px4_state_provider,
-            rosbag_adapter=rosbag_adapter or _FakeRosbagAdapter(),
+            flight_data_monitor=flight_data or flight_data_monitor(),
         )
     )
 

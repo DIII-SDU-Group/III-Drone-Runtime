@@ -15,9 +15,8 @@ import uuid
 
 AIRCRAFT_PROFILES = {"real", "opti_track", "hil"}
 LIFECYCLE_LOGGER = logging.getLogger("iii_drone_runtime.lifecycle")
-# Profiles whose PX4 is the physical flight controller; in HIL and SIM the
-# simulated PX4 takes its clock from the workstation.
-PX4_CLOCK_PROFILES = {"real", "opti_track"}
+# The preflight's recording storage item needs this much free space.
+CRITICAL_FREE_SPACE_BYTES = 1 << 30
 
 
 from fastapi import (
@@ -35,7 +34,6 @@ from pydantic import BaseModel
 from iii_drone_contracts import (
     ActionStartResponse,
     ApiIdentity,
-    AutoStopState,
     BatteryPolicyState,
     CommandRejection,
     CommandRequest,
@@ -46,6 +44,9 @@ from iii_drone_contracts import (
     ControlDomainState,
     DomainName,
     EventSource,
+    FlightDataDomainState,
+    FlightDataStatus,
+    FlightTimeline,
     GenericDomainState,
     InspectionPreflight,
     InspectionPreflightItem,
@@ -58,7 +59,6 @@ from iii_drone_contracts import (
     PayloadDomainState,
     PerceptionDomainState,
     PowerlineDomainState,
-    RosbagDomainState,
     SimulationDomainState,
     ServiceCallRequest,
     ServiceCallResponse,
@@ -104,14 +104,14 @@ from .flight_commands import (
     Px4NavStateModeAdapter,
     register_flight_mode_command_handlers,
 )
-from .iii_lifecycle import (
-    AUTO_STOP_CLIENT_LABEL,
-    AutoStopMonitor,
-    IiiLifecycle,
-    LifecycleObservation,
-    auto_stop_default,
+from .flight_data import FLIGHT_DATA_ROOT, FlightTree, valid_flight_id
+from .flight_data_monitor import (
+    STATUS_STALE_SECONDS,
+    FlightDataMonitor,
+    register_flight_data_command_handlers,
 )
-from .logs import LogSession, LogSourceProvider, resolve_log_session
+from .iii_state import IiiLifecycle
+from .logs import LOGS, LogSession, LogSourceProvider, resolve_log_session
 from .map_state import RuntimeMapAggregator
 from .mission_status import MissionStatusCache
 from .mission_catalog import (
@@ -160,10 +160,11 @@ from .profile_policy import (
     POWERLINE_PERCEPTION,
     RuntimeProfilePolicy,
 )
-from .px4_adapter import PersistentPx4CommandAdapter, register_px4_command_handlers
-from .px4_clock import Px4ClockKeeper
-from .px4_log_stager import Px4LogStager
-from .flight_data import FLIGHT_DATA_ROOT, LOGS, ROSBAGS, flight_data_directory
+from .px4_adapter import (
+    PersistentPx4CommandAdapter,
+    px4_link_endpoint,
+    register_px4_command_handlers,
+)
 from .px4_state import (
     FusedPx4StateProvider,
     HilPx4BatteryStatusRelay,
@@ -171,14 +172,6 @@ from .px4_state import (
     RosPx4StateCache,
 )
 from .runtime_commands import RuntimeCommandHandlers
-from .rosbag import (
-    RosbagController,
-    RosbagRecorderAdapter,
-    RosRosbagRecorderAdapter,
-    recorder_detail,
-    recorder_healthy,
-    register_rosbag_command_handlers,
-)
 from .px4_parameters import Px4ParameterBaseline
 from .safety import RuntimeMutationGate, vehicle_safety_state
 from .session import SessionMetadata
@@ -223,24 +216,17 @@ class RuntimeApiSettings:
     system_id: str = "iii-drone"
     heartbeat_interval_seconds: float = 2.0
     lease_timeout_seconds: float = 8.0
-    px4_mavlink_endpoint: str = "udpin://0.0.0.0:14540"
+    # The PX4 link's gRPC address: mavsdk_server runs as its own unit
+    # (iii-px4-link.service) and the Runtime API is one of its clients.
+    px4_link_endpoint: str = "127.0.0.1:50051"
     px4_system_id: int = 1
     px4_command_transport_enabled: bool = True
     log_dir: str = "/tmp/iii_drone/runtime-api"
     session_log_root: str | None = None
     session_debug_enabled: bool = False
-    # Flight data goes to <flight_data_root>/<profile>/{rosbags,px4-logs,logs};
-    # the profile folder always follows ``profile``.
+    # The system daemon writes flight data to <flight_data_root>/<profile>/;
+    # the runtime reads it there until the daemon reports its own root.
     flight_data_root: str = FLIGHT_DATA_ROOT
-    # Stop III automatically after the aircraft disarms (iii_lifecycle);
-    # None: the profile's default (on for real and opti_track only).
-    auto_stop_after_disarm: bool | None = None
-
-    @property
-    def auto_stop_enabled(self) -> bool:
-        if self.auto_stop_after_disarm is not None:
-            return self.auto_stop_after_disarm
-        return auto_stop_default(self.profile)
 
     @classmethod
     def from_env(cls) -> "RuntimeApiSettings":
@@ -268,9 +254,7 @@ class RuntimeApiSettings:
             lease_timeout_seconds=float(
                 os.environ.get("III_RUNTIME_API_SESSION_LEASE_TIMEOUT_SEC", "8")
             ),
-            px4_mavlink_endpoint=os.environ.get(
-                "III_RUNTIME_API_PX4_MAVLINK_ENDPOINT", "udpin://0.0.0.0:14540"
-            ),
+            px4_link_endpoint=px4_link_endpoint(),
             px4_system_id=_px4_system_id_from_env(),
             px4_command_transport_enabled=os.environ.get(
                 "III_RUNTIME_API_PX4_ENABLED", "1"
@@ -282,9 +266,8 @@ class RuntimeApiSettings:
             session_log_root=os.environ.get("III_RUNTIME_SESSION_LOG_ROOT"),
             session_debug_enabled=_env_bool("III_RUNTIME_SESSION_DEBUG", default=False),
             # Supervision's override for isolated harnesses, shared so the
-            # runtime finds the sessions and recordings it writes.
+            # runtime finds the flights the daemon writes.
             flight_data_root=os.environ.get("III_FLIGHT_DATA_ROOT") or FLIGHT_DATA_ROOT,
-            auto_stop_after_disarm=_env_optional_bool("III_RUNTIME_AUTO_STOP_AFTER_DISARM"),
         )
 
 
@@ -333,13 +316,6 @@ def _env_bool(name: str, *, default: bool) -> bool:
     value = os.environ.get(name)
     if value is None:
         return default
-    return value.strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _env_optional_bool(name: str) -> bool | None:
-    value = os.environ.get(name)
-    if value is None or not value.strip():
-        return None
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
@@ -399,7 +375,7 @@ def create_app(
     pl_mapper_service: PLMapperServiceAdapter | None = None,
     powerline_overview_service: PowerlineOverviewServiceAdapter | None = None,
     pylon_overview_service: PylonOverviewServiceAdapter | None = None,
-    rosbag_adapter: RosbagRecorderAdapter | None = None,
+    flight_data_monitor: FlightDataMonitor | None = None,
     configuration_adapter: ConfigurationServerAdapter | None = None,
     px4_adapter: PersistentPx4CommandAdapter | None = None,
     px4_parameter_baseline: Px4ParameterBaseline | None = None,
@@ -433,19 +409,51 @@ def create_app(
         enabled=runtime_settings.profile in AIRCRAFT_PROFILES
     )
     runtime_state_bus = state_bus or RuntimeStateBus()
-    # Whether III runs, as last observed (once a second); the auto stop and
-    # the PX4 log stager act on it.
+    # Whether III runs, as last observed (once a second).
     runtime_lifecycle = IiiLifecycle()
-    profile_logs_root = flight_data_directory(
-        runtime_settings.profile, LOGS, root=runtime_settings.flight_data_root
+
+    def publish_runtime_event(
+        category: str, message: str, severity: str, details: dict | None = None
+    ) -> None:
+        event = event_log.append(
+            OperatorEvent(
+                event_id=str(uuid.uuid4()),
+                source=EventSource.RUNTIME,
+                category=category,
+                severity=severity,
+                message=message,
+                details=details or {},
+            )
+        )
+        _schedule_on_runtime_loop(runtime_state_bus.send_event(event))
+
+    # Flight data is the system daemon's: its status (read once a second),
+    # its changes as operator events, and the flights in the tree.
+    runtime_flight_data = flight_data_monitor or FlightDataMonitor(
+        status_reader=getattr(
+            getattr(runtime_system, "daemon_client", None), "flight_data_status", None
+        ),
+        tree=FlightTree(
+            root=runtime_settings.flight_data_root, profile=runtime_settings.profile
+        ),
     )
+    if runtime_flight_data.event_sink is None:
+        runtime_flight_data.event_sink = publish_runtime_event
 
     def active_log_session() -> LogSession | None:
-        status = runtime_lifecycle.status()
+        """The open flight's logs (the daemon's), else the newest flight's."""
+        flight_data = runtime_flight_data.status()
+        flight = flight_data.flight if flight_data is not None else None
+        if flight is not None and flight.dir:
+            session_id, session_dir = flight.id, str(Path(flight.dir) / LOGS)
+        else:
+            status = runtime_lifecycle.status()
+            session_id = getattr(status, "log_session_id", None)
+            session_dir = getattr(status, "log_session_dir", None)
         return resolve_log_session(
-            session_id=getattr(status, "log_session_id", None),
-            session_dir=getattr(status, "log_session_dir", None),
-            logs_root=profile_logs_root,
+            session_id=session_id,
+            session_dir=session_dir,
+            profile_root=runtime_flight_data.tree.profile_root,
         )
 
     runtime_log_sources = log_provider or LogSourceProvider(session=active_log_session)
@@ -484,51 +492,10 @@ def create_app(
     runtime_operation_status = operation_status or CustomOperationStatusCache()
     runtime_payload_status = payload_status or PayloadStatusCache()
     runtime_perception_status = perception_status or PerceptionStatusCache()
-    def px4_clock_event(message: str) -> None:
-        event_log.append(
-            OperatorEvent(
-                event_id=str(uuid.uuid4()),
-                source=EventSource.RUNTIME,
-                category="px4_clock",
-                severity="info",
-                message=message,
-            )
-        )
-
-    def publish_runtime_event(
-        category: str, message: str, severity: str, details: dict | None = None
-    ) -> None:
-        event = event_log.append(
-            OperatorEvent(
-                event_id=str(uuid.uuid4()),
-                source=EventSource.RUNTIME,
-                category=category,
-                severity=severity,
-                message=message,
-                details=details or {},
-            )
-        )
-        _schedule_on_runtime_loop(runtime_state_bus.send_event(event))
-
-    def px4_logs_event(message: str, severity: str) -> None:
-        publish_runtime_event("px4_logs", message, severity)
-
+    # A client of the PX4 link for flight commands, telemetry and parameters.
     runtime_px4_adapter = px4_adapter or PersistentPx4CommandAdapter(
-        endpoint=runtime_settings.px4_mavlink_endpoint,
+        endpoint=runtime_settings.px4_link_endpoint,
         enabled=runtime_settings.px4_command_transport_enabled,
-        clock_keeper=Px4ClockKeeper(
-            enabled=runtime_settings.profile in PX4_CLOCK_PROFILES,
-            host_clock=runtime_clock.state,
-            event=px4_clock_event,
-        ),
-        # PX4's logs are staged on this host, sorted by profile, while the
-        # aircraft is disarmed and III is stopped (newest first).
-        log_stager=Px4LogStager(
-            root=runtime_settings.flight_data_root,
-            profile=runtime_settings.profile,
-            event=px4_logs_event,
-            iii_state=runtime_lifecycle.state,
-        ),
     )
     runtime_px4_ros_state = px4_ros_state or RosPx4StateCache()
     # Bound late: the configuration controller is built further down.
@@ -586,22 +553,6 @@ def create_app(
         rclpy_module=_optional_rclpy(),
         event_log=event_log,
     )
-    # The flight recorder records every flight by itself; the runtime only
-    # reports its status and lists the recordings, from the directory the
-    # recorder reports, else the profile's flight-data rosbags directory.
-    runtime_px4_log_stager = getattr(runtime_px4_adapter, "log_stager", None)
-    runtime_rosbag = RosbagController(
-        adapter=rosbag_adapter
-        or RosRosbagRecorderAdapter(
-            node_provider=lambda: runtime_ros_executor.node,
-            storage_root=flight_data_directory(
-                runtime_settings.profile, ROSBAGS, root=runtime_settings.flight_data_root
-            ),
-        ),
-        px4_logs=(
-            runtime_px4_log_stager.state if runtime_px4_log_stager is not None else None
-        ),
-    )
     runtime_mission_catalog_service = (
         mission_catalog_service
         or RosMissionCatalogServiceAdapter(
@@ -641,7 +592,6 @@ def create_app(
         state = supervised_system_state()
         state.capabilities = runtime_capabilities
         state.iii_state = runtime_lifecycle.state()
-        state.auto_stop = AutoStopState(**runtime_auto_stop.state().as_dict())
         session = system_log_session()
         state.log_session_id = session.session_id if session else None
         state.log_session_dir = str(session.directory) if session else None
@@ -765,7 +715,9 @@ def create_app(
             state.latest = latest
         vehicle = runtime_px4_state.state()
         powerline = runtime_perception_status.powerline_state()
-        rosbag = runtime_rosbag.state()
+        # Read once a second by the lifecycle tick; read here only when that
+        # has not happened (a gate must not wait on a silent daemon).
+        flight_data = runtime_flight_data.status(max_age_seconds=STATUS_STALE_SECONDS)
         threshold_name = "/inspection_demo/battery_voltage_threshold_v"
         debounce_name = "/inspection_demo/battery_voltage_debounce_s"
         try:
@@ -851,10 +803,8 @@ def create_app(
             recent_context=recent_context,
             perception_expected=runtime_capabilities.perception_available,
         )
-        storage_ready = (
-            rosbag.free_space_bytes is not None
-            and rosbag.free_space_bytes >= runtime_rosbag.critical_free_space_bytes
-        )
+        free_bytes = flight_data.storage.free_bytes if flight_data is not None else None
+        storage_ready = free_bytes is not None and free_bytes >= CRITICAL_FREE_SPACE_BYTES
         clock = runtime_clock.state()
         items = [
             InspectionPreflightItem(
@@ -992,22 +942,18 @@ def create_app(
                 key="storage",
                 label="Recording storage",
                 passed=storage_ready,
-                source="rosbag filesystem",
-                detail=(
-                    f"{rosbag.free_space_bytes} bytes free"
-                    if rosbag.free_space_bytes is not None
-                    else "free space unavailable"
-                ),
+                source="system daemon flight data storage",
+                detail=storage_detail(flight_data),
             ),
             InspectionPreflightItem(
                 key="flight_recorder",
                 label="Flight recorder",
-                passed=recorder_healthy(rosbag),
-                # Advisory: the recorder records every flight by itself and
-                # its loss costs the flight data, not flight safety.
+                passed=recording_healthy(flight_data),
+                # Advisory: the daemon records every flight by itself and its
+                # loss costs the flight data, not flight safety.
                 hard_gate=False,
-                source="rosbag recorder",
-                detail=recorder_detail(rosbag),
+                source="system daemon flight recording",
+                detail=recording_detail(flight_data),
             ),
             InspectionPreflightItem(
                 key="control_owner",
@@ -1113,7 +1059,37 @@ def create_app(
             )
         )
 
+    def storage_detail(flight_data: FlightDataStatus | None) -> str:
+        if flight_data is None:
+            return f"free space unavailable: {runtime_flight_data.error() or 'no flight data status'}"
+        free = flight_data.storage.free_bytes
+        return f"{free} bytes free" if free is not None else "free space unavailable"
+
+    def recording_healthy(flight_data: FlightDataStatus | None) -> bool:
+        return (
+            flight_data is not None
+            and flight_data.recording.active
+            and not flight_data.recording.error
+        )
+
+    def recording_detail(flight_data: FlightDataStatus | None) -> str:
+        if flight_data is None:
+            return f"flight data status unavailable: {runtime_flight_data.error() or 'not read yet'}"
+        recording = flight_data.recording
+        if recording.error:
+            return recording.error
+        if not recording.active:
+            return "not recording"
+        detail = f"recording {recording.bag_dir or 'the flight'}"
+        if recording.topic_count is not None:
+            detail += f" ({recording.topic_count} topics)"
+        return detail
+
     def require_mission_activation_preflight() -> dict[str, object]:
+        # Never while the log PX4 closed at the last cut still downloads.
+        blocking = runtime_flight_data.px4_log_blocking_reason()
+        if blocking is not None:
+            raise RuntimeError(blocking)
         return require_inspection_preflight(effective_mission_state())
 
     def operation_domain_state() -> OperationDomainState:
@@ -1343,72 +1319,25 @@ def create_app(
         return rejection
 
     class RuntimeLifecycleCommands:
-        """III is in transition while a lifecycle command runs here; a start
-        cancels a running PX4 log download instead of waiting for it."""
-
-        START_COMMANDS = frozenset(
-            {
-                CommandId.RUNTIME_BOOT.value,
-                CommandId.RUNTIME_SYSTEM_START.value,
-                CommandId.RUNTIME_START.value,
-                CommandId.RUNTIME_RESTART.value,
-                CommandId.RUNTIME_PARAMETER_COLD_RESTART.value,
-                CommandId.RUNTIME_SERVICE_START.value,
-                CommandId.RUNTIME_SERVICE_RESTART.value,
-            }
-        )
+        """III is in transition while a lifecycle command runs here."""
 
         def command_started(self, command_id: str) -> dict | None:
+            del command_id
             runtime_lifecycle.command_started()
-            if command_id not in self.START_COMMANDS or runtime_px4_log_stager is None:
-                return None
-            try:
-                message = runtime_px4_log_stager.iii_start_requested()
-            except Exception:
-                return None
-            if message is None:
-                return None
-            return {"px4_log_staging": {"download_cancelled": True, "detail": message}}
+            return None
 
         def command_finished(self, command_id: str) -> None:
             del command_id
             runtime_lifecycle.command_finished()
 
-    def auto_stop_iii(reason: str) -> tuple[bool, str]:
-        """The operator's runtime.stop, with the reason the daemon records."""
-        response = runtime_command_handlers.handle(
-            CommandRequest(
-                request_id=f"auto-stop-{uuid.uuid4()}",
-                command_id=CommandId.RUNTIME_STOP.value,
-                parameters={
-                    "cleanup": True,
-                    "select_nodes": [],
-                    "include_dependencies": False,
-                    "reason": reason,
-                },
-                client_label=AUTO_STOP_CLIENT_LABEL,
-            )
-        )
-        return response.accepted, response.message or (
-            "stopped" if response.accepted else "the stop was rejected"
-        )
-
-    def auto_stop_event(message: str, severity: str, details: dict) -> None:
-        publish_runtime_event("auto_stop", message, severity, details)
-        # The system domain carries the auto stop state: publish it at once.
-        publish_system_state(force=True)
-
-    runtime_auto_stop = AutoStopMonitor(
-        enabled=runtime_settings.auto_stop_enabled,
-        stop=auto_stop_iii,
-        event=auto_stop_event,
-    )
-
     def runtime_status_extras() -> dict:
-        return {
-            "iii_state": runtime_lifecycle.state(),
-            "auto_stop": runtime_auto_stop.state().as_dict(),
-        }
+        # The daemon's flight data (open flight, PX4 log download, auto stop)
+        # as last read: what `iii system status` shows beside III's state.
+        extras: dict = {"iii_state": runtime_lifecycle.state()}
+        flight_data = runtime_flight_data.raw()
+        if flight_data is not None:
+            extras["flight_data"] = flight_data
+        return extras
 
     runtime_command_handlers = RuntimeCommandHandlers(
         daemon_client=runtime_system.daemon_client,
@@ -1420,33 +1349,6 @@ def create_app(
         status_extras=runtime_status_extras,
     )
 
-    def armed_reading() -> bool | None:
-        evidence = runtime_px4_state.state().telemetry_fields.get("armed")
-        if (
-            evidence is None
-            or evidence.freshness != "fresh"
-            or evidence.source_availability != "available"
-            or evidence.disagreement
-            or not isinstance(evidence.value, bool)
-        ):
-            return None
-        return evidence.value
-
-    def operation_active_reading() -> bool | None:
-        try:
-            runtime_operation = runtime_custom_operations.status()
-        except KeyError:
-            runtime_operation = None
-        if runtime_operation is not None and not runtime_operation.terminal:
-            return True
-        state = runtime_operation_status.state()
-        if state.source_availability == "unavailable":
-            return None
-        return (
-            state.latest.get("operation_active") is True
-            or state.status == "custom_operation_active"
-        )
-
     published_system: dict[str, object] = {"key": None}
 
     def publish_system_state(*, force: bool = False) -> None:
@@ -1457,7 +1359,6 @@ def create_app(
             state.active,
             state.iii_state,
             state.log_session_id,
-            state.auto_stop.model_dump_json() if state.auto_stop else None,
         )
         if not force and key == published_system["key"]:
             return
@@ -1468,24 +1369,29 @@ def create_app(
             )
         )
 
-    def mission_active_reading() -> bool | None:
-        reading = getattr(runtime_mission_status, "mission_active", None)
-        return reading() if callable(reading) else None
+    published_flight_data: dict[str, object] = {"key": None}
 
-    def observe_iii_lifecycle() -> None:
-        """Once a second: III's state, and the auto stop's look at the aircraft."""
-        try:
-            iii = runtime_lifecycle.observe(runtime_system.status())
-            observed_log_session["session"] = active_log_session()
-            runtime_auto_stop.observe(
-                LifecycleObservation(
-                    armed=armed_reading(),
-                    mission_active=mission_active_reading(),
-                    operation_active=operation_active_reading(),
-                    iii=iii,
+    def publish_flight_data_state(*, force: bool = False) -> FlightDataDomainState:
+        state = runtime_flight_data.state()
+        runtime_state_bus.snapshot.flight_data = state
+        key = state.model_dump_json(exclude={"runtime_timestamp"})
+        if force or key != published_flight_data["key"]:
+            published_flight_data["key"] = key
+            _schedule_on_runtime_loop(
+                runtime_state_bus.send_patch(
+                    OperatorStatePatch(domain=DomainName.FLIGHT_DATA, state=state)
                 )
             )
+        return state
+
+    def observe_iii_lifecycle() -> None:
+        """Once a second: III's state and the daemon's flight data."""
+        try:
+            runtime_lifecycle.observe(runtime_system.status())
+            runtime_flight_data.refresh()
+            observed_log_session["session"] = active_log_session()
             publish_system_state()
+            publish_flight_data_state()
         except Exception as exc:  # the next tick tries again
             LIFECYCLE_LOGGER.warning("III lifecycle observation failed: %s", exc)
 
@@ -1586,9 +1492,9 @@ def create_app(
             ),
             event_log=event_log,
         )
-        register_rosbag_command_handlers(
+        register_flight_data_command_handlers(
             dispatcher,
-            controller=runtime_rosbag,
+            monitor=runtime_flight_data,
             event_log=event_log,
         )
         register_configuration_command_handlers(
@@ -1605,7 +1511,7 @@ def create_app(
     # The once-a-second III lifecycle look (also run by tests) and its parts.
     app.state.observe_iii_lifecycle = observe_iii_lifecycle
     app.state.iii_lifecycle = runtime_lifecycle
-    app.state.auto_stop = runtime_auto_stop
+    app.state.flight_data = runtime_flight_data
 
     @app.exception_handler(ConfigurationServerUnavailable)
     async def configuration_server_unavailable(
@@ -1737,7 +1643,7 @@ def create_app(
             )
         )
         runtime_state_bus.snapshot.map = map_domain_state(runtime_map.state(force=True))
-        runtime_state_bus.snapshot.rosbag = runtime_rosbag.state()
+        runtime_state_bus.snapshot.flight_data = runtime_flight_data.state()
         runtime_state_bus.snapshot.configuration = runtime_configuration.state()
 
     def control_state_with_awareness() -> ControlDomainState:
@@ -1913,13 +1819,11 @@ def create_app(
             permission=runtime_perception_permission.mutating_permission("perception")
         )
         map_state = runtime_map.state(force=True)
-        rosbag_state = runtime_rosbag.state()
         runtime_state_bus.snapshot.mission = mission_state
         runtime_state_bus.snapshot.operation = operation_state
         runtime_state_bus.snapshot.perception = perception_state
         runtime_state_bus.snapshot.powerline = powerline_state
         runtime_state_bus.snapshot.map = map_domain_state(map_state)
-        runtime_state_bus.snapshot.rosbag = rosbag_state
         loop = loop_holder.get("loop")
         if loop is None or not loop.is_running():
             return
@@ -1931,7 +1835,6 @@ def create_app(
             OperatorStatePatch(
                 domain=DomainName.MAP, state=map_domain_state(map_state)
             ),
-            OperatorStatePatch(domain=DomainName.ROSBAG, state=rosbag_state),
         ):
             _schedule_on_runtime_loop(runtime_state_bus.send_patch(patch))
 
@@ -2053,21 +1956,44 @@ def create_app(
         runtime_state_bus.snapshot.powerline = state
         return state
 
-    @app.get("/rosbag/status", response_model=RosbagDomainState)
-    def rosbag_status(
+    @app.get("/flight-data/status", response_model=FlightDataDomainState)
+    def flight_data_status(
         session_metadata: SessionMetadata = Depends(require_browser_session),
-    ) -> RosbagDomainState:
+    ) -> FlightDataDomainState:
         del session_metadata
-        state = runtime_rosbag.state()
-        runtime_state_bus.snapshot.rosbag = state
-        return state
+        runtime_flight_data.refresh()
+        return publish_flight_data_state()
 
-    @app.get("/rosbags")
-    def list_rosbags(
+    @app.get("/flight-data/flights")
+    def flight_data_flights(
         session_metadata: SessionMetadata = Depends(require_browser_session),
     ) -> dict:
         del session_metadata
-        return {"recordings": runtime_rosbag.recordings()}
+        return {
+            "flights": [
+                flight.model_dump(mode="json")
+                for flight in runtime_flight_data.state().flights
+            ]
+        }
+
+    @app.get("/flight-data/flights/{flight_id}/timeline", response_model=FlightTimeline)
+    def flight_data_timeline(
+        flight_id: str,
+        session_metadata: SessionMetadata = Depends(require_browser_session),
+    ) -> FlightTimeline:
+        del session_metadata
+        if not valid_flight_id(flight_id):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"not a flight id: {flight_id}",
+            )
+        timeline = runtime_flight_data.timeline(flight_id)
+        if timeline is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"no flight {flight_id} on this runtime host",
+            )
+        return timeline
 
     @app.get("/configuration/manifest")
     def configuration_manifest(
@@ -2401,6 +2327,18 @@ def create_app(
         runtime_state_bus.snapshot.vehicle = state
         return state
 
+    @app.get("/cli/flight-data/status")
+    def cli_flight_data_status() -> dict:
+        """The system daemon's flight data object as-is, for CLI gates.
+
+        The CLI refuses ``iii deploy dev``, ``iii deploy missions``, ``iii
+        host provision`` and ``iii px4 param-baseline`` while
+        ``px4_log.blocking`` is true. ``{"available": false, "error": ...}``
+        when the daemon does not answer.
+        """
+
+        return runtime_flight_data.cli_status()
+
     @app.get("/cli/px4/parameter-baseline")
     def cli_px4_parameter_baseline() -> dict:
         """Compare the flight controller's parameters with the profile's baseline."""
@@ -2425,6 +2363,10 @@ def create_app(
         # evidence.
         vehicle = vehicle_safety_state(runtime_px4_state.state())
         reason = RuntimeMutationGate(vehicle).rejection_reason(command_id)
+        if reason is None:
+            # The apply reboots the flight controller: never while the log
+            # PX4 closed at the last cut still downloads.
+            reason = runtime_flight_data.px4_log_blocking_reason()
         result: dict = {}
         if reason is None:
             try:

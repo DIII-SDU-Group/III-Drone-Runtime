@@ -10,6 +10,27 @@ import subprocess
 import time
 
 
+class DaemonCommandRefused(RuntimeError):
+    """The daemon refused a command with a code, e.g. while the newest PX4 log
+    downloads (``PX4_LOG_DOWNLOAD_IN_PROGRESS``, with ``px4_log``)."""
+
+    def __init__(self, message: str, *, code: str, response: dict):
+        super().__init__(message)
+        self.code = code
+        self.response = response
+
+    @property
+    def px4_log(self) -> dict | None:
+        value = self.response.get("px4_log")
+        return value if isinstance(value, dict) else None
+
+    def details(self) -> dict:
+        details = {"daemon_code": self.code}
+        if self.px4_log is not None:
+            details["px4_log"] = self.px4_log
+        return details
+
+
 class DaemonClient:
     """Client for the local daemon Unix-socket protocol.
 
@@ -90,7 +111,11 @@ class DaemonClient:
             raise RuntimeError("No response from system daemon.")
         response = json.loads(data.decode("utf-8"))
         if not response.get("ok"):
-            raise RuntimeError(response.get("error", "Unknown daemon error"))
+            message = response.get("error", "Unknown daemon error")
+            code = response.get("code")
+            if code:
+                raise DaemonCommandRefused(str(message), code=str(code), response=response)
+            raise RuntimeError(message)
         return response["result"]
 
     def ping(self) -> bool:
@@ -158,8 +183,8 @@ class DaemonClient:
             "select_nodes": select_nodes,
             "include_dependencies": include_dependencies,
         }
-        # Recorded in the session's session.yaml by a daemon that knows it;
-        # an older daemon ignores the key.
+        # Why the system stopped, for the daemon's own log; an older daemon
+        # ignores the key.
         if reason:
             request["reason"] = reason
         return self._request(request)
@@ -189,6 +214,15 @@ class DaemonClient:
     def runtime_status(self) -> dict:
         """Read the daemon's constant-time command-gating snapshot."""
         return self._request({"command": "runtime_status"}, timeout_sec=2.0)
+
+    def flight_data_status(self) -> dict:
+        """The daemon's flight data status: open flight, recording, PX4 link,
+        PX4 log download, auto stop and storage (also ``flight_data`` in its
+        status reply)."""
+        result = self._request({"command": "flight_data_status"}, timeout_sec=2.0)
+        if isinstance(result, dict) and isinstance(result.get("flight_data"), dict):
+            return result["flight_data"]
+        return result
 
     def list_nodes(self) -> list[str]:
         return self._request({"command": "list_nodes"})["managed_nodes"]

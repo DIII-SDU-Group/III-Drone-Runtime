@@ -21,6 +21,8 @@ from iii_drone_runtime.api.app import RuntimeApiSettings, create_app
 from iii_drone_runtime.api.mission_status import MissionStatusCache
 from iii_drone_runtime.api.operation_status import CustomOperationStatusCache
 
+from flight_data_fakes import flight_data_monitor
+
 
 class _FakeGoal:
     accepted = True
@@ -56,14 +58,6 @@ class _FakePLMapperService:
 class _FakeOverviewService:
     def update(self, *, timeout_s):
         return {"success": True, "timeout_s": timeout_s}
-
-
-class _FakeRosbagAdapter:
-    def status(self):
-        return {"recording": False}
-
-    def list_recordings(self):
-        return [{"recording_id": "2026-12-01/manual/2026-12-01_14-00-00Z", "date": "2026-12-01", "segment": "manual"}]
 
 
 class _FakeConfigurationServer:
@@ -201,7 +195,7 @@ def _client(*, mission_active=False, operation_active=False, configuration=None,
             gripper_service=gripper or _FakeGripperService(),
             pl_mapper_service=pl_mapper or _FakePLMapperService(),
             powerline_overview_service=_FakeOverviewService(),
-            rosbag_adapter=_FakeRosbagAdapter(),
+            flight_data_monitor=flight_data_monitor(),
             configuration_adapter=configuration or _FakeConfigurationServer(),
             px4_state_provider=SimpleNamespace(
                 state=lambda: vehicle_state,
@@ -231,7 +225,8 @@ def test_handler_permission_metadata_is_visible_for_all_operator_classes():
     metadata = client.get("/commands/handlers", headers=headers).json()["actions"]
 
     assert metadata[CommandId.CUSTOM_OPERATION_VALIDATE.value]["permission"] == "read_only"
-    assert metadata[CommandId.ROSBAG_LIST.value]["permission"] == "read_only"
+    assert metadata[CommandId.FLIGHT_DATA_LIST.value]["permission"] == "read_only"
+    assert metadata[CommandId.FLIGHT_DATA_STATUS.value]["permission"] == "read_only"
     assert metadata[CommandId.CONFIGURATION_LIST_SNAPSHOTS.value]["permission"] == "read_only"
     assert metadata[CommandId.PAYLOAD_GRIPPER_OPEN.value]["permission"] == "mutating"
     assert metadata[CommandId.PERCEPTION_PL_MAPPER_START.value]["permission"] == "mutating"
@@ -253,7 +248,7 @@ def test_mission_mode_allows_declared_read_only_calls_and_rejects_mutations():
         CommandId.CUSTOM_OPERATION_VALIDATE.value,
         {"operation": "hover", "arguments": {"duration_s": 2.0}},
     )
-    rosbag_list = _start(client, headers, CommandId.ROSBAG_LIST.value)
+    flight_list = _start(client, headers, CommandId.FLIGHT_DATA_LIST.value)
     config_list = _start(client, headers, CommandId.CONFIGURATION_LIST_SNAPSHOTS.value)
     operation_start = _start(
         client,
@@ -273,7 +268,7 @@ def test_mission_mode_allows_declared_read_only_calls_and_rejects_mutations():
     assert validate["accepted"] is True
     assert validate["result"]["validation"]["ok"] is False
     assert "Mission mode" in "; ".join(validate["result"]["validation"]["rejection_reasons"])
-    assert rosbag_list["accepted"] is True
+    assert flight_list["accepted"] is True
     assert config_list["accepted"] is True
     assert operation_start["accepted"] is False
     assert "Mission mode" in operation_start["rejection"]["message"]
