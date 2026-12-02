@@ -291,6 +291,57 @@ def test_missing_or_stale_ros_source_blocks_when_mavsdk_state_is_incomplete():
     assert "stale" in stale.dangerous_command_rejection_reason()
 
 
+def test_stale_dds_topics_give_way_to_the_healthy_px4_link():
+    """After a flight the DDS agent is stopped: the PX4 link's current state is used."""
+    stale_cache = _ros_cache(armed=False, in_air=False)
+    old = datetime.now(timezone.utc) - timedelta(minutes=20)
+    stale_cache._last_vehicle_status_at = old
+    stale_cache._last_land_detected_at = old
+    provider = FusedPx4StateProvider(
+        command_adapter=_FakeCommandAdapter(_command_status(armed=False, in_air=False, nav_state="mission")),
+        ros_state=stale_cache,
+    )
+
+    state = provider.state()
+
+    for field in ("armed", "in_air"):
+        evidence = state.telemetry_fields[field]
+        assert evidence.source == "MAVSDK" and evidence.freshness == "fresh", field
+    assert state.armed is False and state.in_air is False
+    assert state.latest["disagreements"] == []
+
+
+def test_stale_dds_values_never_disagree_with_the_px4_link():
+    stale_cache = _ros_cache(armed=True, in_air=True)
+    stale_cache._last_vehicle_status_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+    stale_cache._last_land_detected_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+    provider = FusedPx4StateProvider(
+        command_adapter=_FakeCommandAdapter(_command_status(armed=False, in_air=False)),
+        ros_state=stale_cache,
+    )
+
+    state = provider.state()
+
+    assert state.armed is False and state.in_air is False
+    assert state.latest["disagreements"] == []
+    assert provider.dangerous_command_rejection_reason() is None
+
+
+def test_a_stale_px4_link_keeps_the_last_dds_values_marked_stale():
+    stale_cache = _ros_cache(armed=False, in_air=False)
+    old = datetime.now(timezone.utc) - timedelta(seconds=30)
+    stale_cache._last_vehicle_status_at = old
+    stale_cache._last_land_detected_at = old
+    provider = FusedPx4StateProvider(
+        command_adapter=_FakeCommandAdapter(_command_status(last_update_at=old)),
+        ros_state=stale_cache,
+    )
+
+    evidence = provider.state().telemetry_fields["in_air"]
+
+    assert evidence.source == "PX4 ROS/uXRCE" and evidence.freshness == "stale"
+
+
 def test_registered_external_nav_state_uses_mode_label_before_fusion():
     provider = FusedPx4StateProvider(
         command_adapter=_FakeCommandAdapter(_command_status(flight_mode="UNKNOWN", nav_state="unknown")),

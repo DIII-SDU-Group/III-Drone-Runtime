@@ -408,7 +408,33 @@ class FusedPx4StateProvider:
     def state(self) -> VehicleDomainState:
         command = self.command_adapter.status()
         ros = self._with_registered_mode_label(self.ros_state.status())
-        disagreements = _disagreements(command, ros)
+        # PX4's DDS topics win while they are fresh; once they stop (the DDS
+        # agent is stopped after every flight) the PX4 link's current values
+        # do, so armed and in-air stay known whenever the link is healthy.
+        now = _utc_now()
+        stale_after = self.ros_state.stale_after_seconds
+
+        def fresh(timestamp: datetime | None) -> bool:
+            return timestamp is not None and (now - timestamp).total_seconds() <= stale_after
+
+        command_fresh = bool(command.connected) and fresh(command.last_update_at)
+        ros_fresh = {
+            "armed": fresh(ros.last_vehicle_status_at),
+            "in_air": fresh(ros.last_land_detected_at),
+            "nav_state": fresh(ros.last_vehicle_status_at),
+        }
+
+        def from_ros(field_name: str, ros_value: Any, command_value: Any) -> bool:
+            if ros_value is None:
+                return False
+            return ros_fresh[field_name] or not command_fresh or command_value is None
+
+        use_ros = {
+            "armed": from_ros("armed", ros.armed, command.armed),
+            "in_air": from_ros("in_air", ros.in_air, command.in_air),
+            "nav_state": from_ros("nav_state", ros.nav_state, command.nav_state),
+        }
+        disagreements = _disagreements(command, ros, ros_fresh)
         degraded_reasons = _degraded_reasons(command, ros, disagreements)
 
         source_availability = SourceAvailability.AVAILABLE.value
@@ -419,9 +445,9 @@ class FusedPx4StateProvider:
 
         telemetry = ros.telemetry
         values = {
-            "armed": ros.armed if ros.armed is not None else command.armed,
-            "in_air": ros.in_air if ros.in_air is not None else command.in_air,
-            "nav_state": ros.nav_state if ros.nav_state is not None else command.nav_state,
+            "armed": ros.armed if use_ros["armed"] else command.armed,
+            "in_air": ros.in_air if use_ros["in_air"] else command.in_air,
+            "nav_state": ros.nav_state if use_ros["nav_state"] else command.nav_state,
             "failsafe": ros.failsafe,
             **{key: telemetry.get(key) for key in _TELEMETRY_SOURCES},
         }
@@ -434,6 +460,7 @@ class FusedPx4StateProvider:
             ros=ros,
             disagreements=disagreements,
             stale_after_seconds=self.ros_state.stale_after_seconds,
+            use_ros=use_ros,
         )
         return VehicleDomainState(
             source_label="px4_fusion",
@@ -502,11 +529,20 @@ class FusedPx4StateProvider:
         return replace(ros, nav_state=label, raw=raw)
 
 
-def _disagreements(command: Px4CommandTransportStatus, ros: RosPx4BridgeStatus) -> list[dict[str, Any]]:
+def _disagreements(
+    command: Px4CommandTransportStatus,
+    ros: RosPx4BridgeStatus,
+    ros_fresh: dict[str, bool] | None = None,
+) -> list[dict[str, Any]]:
+    """Fields where the PX4 link and PX4's DDS topics disagree (only while DDS is fresh)."""
+    fresh = ros_fresh or {}
     rows: list[dict[str, Any]] = []
-    _append_disagreement(rows, "armed", command.armed, ros.armed)
-    _append_disagreement(rows, "in_air", command.in_air, ros.in_air)
-    _append_disagreement(rows, "nav_state", _normalise_nav_state(command.nav_state), _normalise_nav_state(ros.nav_state))
+    if fresh.get("armed", True):
+        _append_disagreement(rows, "armed", command.armed, ros.armed)
+    if fresh.get("in_air", True):
+        _append_disagreement(rows, "in_air", command.in_air, ros.in_air)
+    if fresh.get("nav_state", True):
+        _append_disagreement(rows, "nav_state", _normalise_nav_state(command.nav_state), _normalise_nav_state(ros.nav_state))
     return rows
 
 
@@ -537,6 +573,7 @@ def _field_evidence(
     ros: RosPx4BridgeStatus,
     disagreements: list[dict[str, Any]],
     stale_after_seconds: float,
+    use_ros: dict[str, bool] | None = None,
 ) -> dict[str, TelemetryFieldState]:
     now = _utc_now()
     timestamps = telemetry.get("source_timestamps", {})
@@ -561,8 +598,9 @@ def _field_evidence(
         ("nav_state", ros.nav_state, ros.last_vehicle_status_at),
         ("failsafe", ros.failsafe, ros.last_vehicle_status_at),
     ):
-        source = "PX4 ROS/uXRCE" if ros_value is not None else "MAVSDK"
-        timestamp = ros_timestamp if ros_value is not None else command.last_update_at
+        chosen_ros = (use_ros or {}).get(field_name, ros_value is not None)
+        source = "PX4 ROS/uXRCE" if chosen_ros else "MAVSDK"
+        timestamp = ros_timestamp if chosen_ros else command.last_update_at
         available = values.get(field_name) is not None and timestamp is not None
         fresh = available and (now - timestamp).total_seconds() <= stale_after_seconds
         disagreement = field_name in disagreement_fields
