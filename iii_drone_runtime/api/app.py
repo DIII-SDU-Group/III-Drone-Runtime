@@ -109,6 +109,7 @@ from .flight_data import FLIGHT_DATA_ROOT, FlightTree, valid_flight_id
 from .flight_data_monitor import (
     STATUS_STALE_SECONDS,
     FlightDataMonitor,
+    annotate_px4_reboot,
     register_flight_data_command_handlers,
 )
 from .iii_state import IiiLifecycle
@@ -674,6 +675,9 @@ def create_app(
         state.latest["combined_drone_awareness"] = (
             runtime_drone_awareness.state().as_dict()
         )
+        # A planned flight controller reboot explains a lost PX4 link.
+        reboot_reader = getattr(runtime_flight_data, "px4_reboot", None)
+        annotate_px4_reboot(state, reboot_reader() if callable(reboot_reader) else None)
         return state
 
     def px4_mode_label() -> str:

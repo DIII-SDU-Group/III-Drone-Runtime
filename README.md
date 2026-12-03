@@ -148,6 +148,19 @@ stopped. A baseline apply reboots through the same path; when that path
 refuses, the apply still writes and verifies the parameters and reports
 `reboot_needed` with the reason. While a reboot runs, a baseline apply is
 refused.
+
+A reboot drops PX4's link on purpose, so the Runtime API presents it as a
+planned reboot, not a fault (`api/flight_data_monitor.py`). The daemon's
+`px4_reboot` status (stages `sending`, `rebooting`, `returning`,
+`parameters`, then `done` or `failed`) is published in the `flight_data`
+domain (`px4_reboot`, with the Runtime API's `timeout_seconds` and
+`overdue`). While it runs within `PX4_REBOOT_TIMEOUT_SECONDS` (180 s, the
+CLI's `--timeout` default), the link's loss and return are info events
+(`px4_reboot`, `px4_link`), a PX4 log listing error is info, and the fused
+vehicle state stays stale (commands and runtime mutations stay refused) with a
+reason that names the reboot and its stage and `latest.px4_reboot`. A failed
+reboot, one past the timeout (`overdue`, after which the link's loss is a
+fault again) and a reboot that ends without the link warn.
 `III_RUNTIME_API_PX4_ENABLED=0` turns the client off.
 
 ## Flight Data
@@ -168,7 +181,8 @@ flight. Otherwise the Runtime API only reads:
 
 - Status: once a second the runtime reads the daemon's `flight_data` status
   (`{"command": "flight_data_status"}`: the open flight, the recording, the
-  PX4 link, the PX4 logs and the storage) and publishes
+  PX4 link, the PX4 logs, the storage and the flight controller reboot) and
+  publishes
   it as the `flight_data` domain (`GET /flight-data/status`) together with the
   flights read from the tree, newest first (`GET /flight-data/flights`: start,
   end or cut off, flown or not, takeoffs, airborne time, missions, PX4 logs and
@@ -176,7 +190,8 @@ flight. Otherwise the Runtime API only reads:
   only when their folders change. Changes become operator events:
   `flight_data` (flight opened/closed, a disarm held open by a mission or the
   gripper on the cable), `recording`, `px4_logs` (a download holding arming,
-  a log pulled, the rotation warning, missing logs, errors) and `px4_link`.
+  a log pulled, the rotation warning, missing logs, errors), `px4_link` and
+  `px4_reboot` (a planned reboot's link loss is info, see above).
 - Timeline: `GET /flight-data/flights/{id}/timeline` returns the flight's
   `timeline.jsonl` events and the segments derived from them: ground before the
   first arm, each airborne stretch (takeoff to landing), each mission run and

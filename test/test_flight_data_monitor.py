@@ -305,3 +305,156 @@ def test_the_lifecycle_tick_publishes_the_flight_data_domain_and_its_events():
     assert "auto_stop" not in snapshot["flight_data"]
     assert "rosbag" not in snapshot
     assert "auto_stop" not in client.get("/system/health").json()
+
+
+# -- a planned flight controller reboot ---------------------------------------------------
+
+
+def _reboot(state="sending", *, active=True, elapsed=1.0, **fields):
+    """As Supervision's Px4Rebooter reports it (``px4_reboot`` in the status)."""
+    return {
+        "active": active, "state": state, "id": 1, "requested_at": "2026-12-03T19:20:00Z", "forced": False,
+        "overridden": [], "seconds": None, "link_dropped_after_seconds": None, "heartbeat_after_seconds": None,
+        "parameters_after_seconds": None, "clock": None, "error": None, "detail": state,
+        **({"elapsed_seconds": elapsed} if active else {}), **fields,
+    }
+
+
+def _link(connected, error=None):
+    return {"connected": connected, "armed": None if not connected else False,
+            "in_air": None if not connected else False, "landed_state": None, "error": error}
+
+
+def _messages(events):
+    return [(category, severity, message) for category, message, severity, _details in events]
+
+
+def test_a_planned_reboot_drops_the_link_without_a_warning():
+    monitor, reader, events = _watch()
+    reader.status["px4_reboot"] = _reboot("sending")
+    monitor.refresh()
+    reader.status["px4_reboot"] = _reboot("returning", elapsed=3.0, link_dropped_after_seconds=1.2)
+    reader.status["px4_link"] = _link(False, "PX4 heartbeat lost")
+    monitor.refresh()
+    # The listing as PX4 comes back fails once: not an alarm during the reboot.
+    reader.status["px4_log"] = {**reader.status["px4_log"], "last_error": "listing PX4's logs failed: timeout"}
+    reader.status["px4_reboot"] = _reboot("parameters", elapsed=30.0, link_dropped_after_seconds=1.2,
+                                          heartbeat_after_seconds=29.0)
+    reader.status["px4_link"] = _link(True)
+    monitor.refresh()
+    reader.status["px4_reboot"] = _reboot("done", active=False, seconds=34.0, heartbeat_after_seconds=29.0)
+    monitor.refresh()
+    monitor.refresh()  # nothing new
+
+    assert _messages(events) == [
+        ("px4_reboot", "info", "Flight controller reboot requested: PX4's link drops and returns as part of it"),
+        ("px4_link", "info", "PX4's link dropped: the flight controller is rebooting (planned, link dropped, "
+                             "waiting for PX4's heartbeat)"),
+        ("px4_logs", "info", "PX4 log error while the flight controller reboots: listing PX4's logs failed: timeout"),
+        ("px4_link", "info", "PX4's heartbeat is back after the reboot"),
+        ("px4_reboot", "info", "Flight controller reboot done: PX4 is back with its parameters after 34 s"),
+    ]
+    assert all(severity == "info" for _category, _message, severity, _details in events)
+    state = monitor.state()
+    assert state.px4_reboot.state == "done" and state.px4_reboot.seconds == 34.0
+    assert state.px4_reboot.timeout_seconds == 180.0 and state.px4_reboot.overdue is False
+
+
+def test_the_link_returning_as_the_reboot_finishes_is_still_the_reboots():
+    monitor, reader, events = _watch(daemon_flight_data(px4_link=_link(False), px4_reboot=_reboot("returning")))
+    reader.status["px4_link"] = _link(True)
+    reader.status["px4_reboot"] = _reboot("done", active=False, seconds=20.0)
+    monitor.refresh()
+    assert _messages(events) == [
+        ("px4_link", "info", "PX4's heartbeat is back after the reboot"),
+        ("px4_reboot", "info", "Flight controller reboot done: PX4 is back with its parameters after 20 s"),
+    ]
+
+
+def test_a_failed_reboot_warns_and_names_the_missing_link():
+    monitor, reader, events = _watch(daemon_flight_data(px4_reboot=_reboot("rebooting")))
+    reader.status["px4_link"] = _link(False, "PX4 heartbeat lost")
+    reader.status["px4_reboot"] = _reboot("returning", elapsed=10.0)
+    monitor.refresh()
+    error = "PX4's heartbeat did not return within 120 s of the reboot; check the flight controller (power, link), or power-cycle it"
+    reader.status["px4_reboot"] = _reboot("failed", active=False, seconds=121.0, error=error)
+    monitor.refresh()
+
+    assert _messages(events)[0][1] == "info"  # the drop itself was the reboot's
+    assert _messages(events)[1:] == [
+        ("px4_reboot", "warning", f"Flight controller reboot failed after 121 s: {error}; the daemon has no PX4 "
+                                  "link: PX4 heartbeat lost"),
+    ]
+
+
+def test_a_reboot_that_failed_with_the_link_up_warns():
+    monitor, reader, events = _watch(daemon_flight_data(px4_reboot=_reboot("rebooting")))
+    reader.status["px4_reboot"] = _reboot("failed", active=False, seconds=5.0,
+                                          error="PX4 did not take the reboot: command denied")
+    monitor.refresh()
+    assert _messages(events) == [
+        ("px4_reboot", "warning", "Flight controller reboot failed after 5 s: PX4 did not take the reboot: command denied"),
+    ]
+
+
+def test_an_overdue_reboot_warns_and_its_link_loss_is_a_fault_again():
+    monitor, reader, events = _watch(daemon_flight_data(px4_link=_link(False), px4_reboot=_reboot("returning", elapsed=170.0)))
+    reader.status["px4_reboot"] = _reboot("returning", elapsed=181.0)
+    monitor.refresh()
+    monitor.refresh()  # once
+    assert _messages(events) == [
+        ("px4_reboot", "warning", "The flight controller reboot has run 181 s (timeout 180 s) and PX4 is not back "
+                                  "(link dropped, waiting for PX4's heartbeat); check the flight controller "
+                                  "(power, link) or power-cycle it"),
+    ]
+    assert monitor.state().px4_reboot.overdue is True
+    # Past the timeout a lost link is a lost link.
+    assert monitor.px4_reboot().planned_link_loss is False
+
+
+def test_a_link_lost_without_a_reboot_or_after_it_still_warns():
+    monitor, reader, events = _watch(daemon_flight_data(px4_reboot=_reboot("done", active=False, seconds=30.0)))
+    reader.status["px4_link"] = _link(False, "no heartbeat")
+    monitor.refresh()
+    assert _messages(events) == [("px4_link", "warning", "The daemon lost the PX4 link: no heartbeat")]
+    # An older daemon without px4_reboot: as before.
+    status = daemon_flight_data()
+    status.pop("px4_reboot", None)
+    monitor, reader, events = _watch(status)
+    reader.status["px4_link"] = _link(False)
+    monitor.refresh()
+    assert _messages(events) == [("px4_link", "warning", "The daemon lost the PX4 link")]
+
+
+def test_the_vehicle_state_names_a_running_reboot_and_stays_refused():
+    reader = DaemonFlightData(daemon_flight_data(profile="real", px4_link=_link(False),
+                                                 px4_reboot=_reboot("returning", elapsed=12.0)))
+    lost = _vehicle()
+    lost.freshness = Freshness.STALE
+    lost.source_availability = SourceAvailability.DEGRADED
+    lost.degraded_reason = "PX4 MAVSDK connection lost"
+    app = create_app(
+        settings=RuntimeApiSettings(runtime_id="t", runtime_name="T", profile="real"),
+        flight_data_monitor=flight_data_monitor(reader=reader),
+        px4_state_provider=SimpleNamespace(state=lambda: lost.model_copy(deep=True),
+                                           dangerous_command_rejection_reason=lambda: "PX4 MAVSDK connection lost"),
+    )
+    client = TestClient(app)
+    app.state.flight_data.refresh()
+
+    vehicle = client.get("/cli/vehicle/status").json()
+    assert vehicle["freshness"] == "stale"  # still not a known, fresh state
+    assert vehicle["degraded_reason"] == ("flight controller rebooting (planned, link dropped, waiting for PX4's "
+                                          "heartbeat): PX4 MAVSDK connection lost")
+    assert vehicle["latest"]["px4_reboot"]["state"] == "returning"
+
+    reader.status["px4_reboot"] = _reboot("returning", elapsed=200.0)
+    app.state.flight_data.refresh()
+    vehicle = client.get("/cli/vehicle/status").json()
+    assert vehicle["degraded_reason"].startswith("flight controller reboot overdue (200 s")
+
+    reader.status["px4_reboot"] = _reboot("failed", active=False, seconds=150.0, error="no heartbeat")
+    app.state.flight_data.refresh()
+    vehicle = client.get("/cli/vehicle/status").json()
+    assert vehicle["degraded_reason"] == "PX4 MAVSDK connection lost"
+    assert "px4_reboot" not in vehicle["latest"]

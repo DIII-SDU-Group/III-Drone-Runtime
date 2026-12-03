@@ -10,6 +10,12 @@ flights read from the tree, turns its changes into operator events, forwards
 reads ``px4_log.blocking`` to refuse a mission start, a PX4 parameter baseline
 apply and a flight controller reboot while a PX4 log downloads (III's PX4
 arming check refuses arming meanwhile).
+
+A flight controller reboot (``iii px4 reboot``, the daemon's ``px4_reboot``)
+drops the PX4 link on purpose. While it runs and is not overdue
+(``PX4_REBOOT_TIMEOUT_SECONDS``), the link's loss and return are reported as
+its stages (info), not as a lost link (warning); a reboot that fails, runs
+past the timeout or ends without the link warns.
 """
 
 from __future__ import annotations
@@ -27,6 +33,7 @@ from iii_drone_contracts import (
     ErrorCode,
     EventSource,
     FlightDataDomainState,
+    FlightDataPx4Reboot,
     FlightDataStatus,
     FlightTimeline,
     HandlerPermission,
@@ -44,6 +51,11 @@ PX4_LOG_DOWNLOAD_IN_PROGRESS = "PX4_LOG_DOWNLOAD_IN_PROGRESS"
 # A status read older than this is stale; a gate reads the daemon again.
 STATUS_STALE_SECONDS = 3.0
 GATE_MAX_AGE_SECONDS = 1.5
+# A reboot still running after this is overdue: PX4's link loss is a fault
+# again. The daemon gives up by itself well before (about 160 s at most);
+# the same as ``iii px4 reboot --timeout``'s default.
+PX4_REBOOT_TIMEOUT_SECONDS = 180.0
+PX4_REBOOT_FINISHED_STATES = ("done", "failed")
 
 EventSink = Callable[[str, str, str, dict[str, Any]], None]
 
@@ -137,6 +149,7 @@ class FlightDataMonitor:
             if not isinstance(raw, dict):
                 raise RuntimeError("the system daemon's flight data status is not an object")
             status = FlightDataStatus.model_validate(raw)
+            _judge_px4_reboot(status.px4_reboot)
         except Exception as exc:
             with self._lock:
                 self._error = str(exc) or exc.__class__.__name__
@@ -185,6 +198,11 @@ class FlightDataMonitor:
     def error(self) -> str | None:
         with self._lock:
             return self._error
+
+    def px4_reboot(self) -> FlightDataPx4Reboot | None:
+        """The running or last flight controller reboot (last fresh read)."""
+        status = self.status()
+        return status.px4_reboot if status is not None else None
 
     def open_flight_id(self) -> str | None:
         status = self.status()
@@ -235,6 +253,7 @@ class FlightDataMonitor:
             px4_link=status.px4_link,
             px4_log=status.px4_log,
             storage=status.storage,
+            px4_reboot=status.px4_reboot,
             flights=flights,
         )
 
@@ -342,13 +361,122 @@ def _changes(before: FlightDataStatus, after: FlightDataStatus) -> list[tuple[st
         out.append(("px4_logs", f"{new_log.missing_count - (old_log.missing_count or 0)} PX4 log(s) no longer on "
                     "PX4 before they were pulled (missing)", "warning", {}))
     if new_log.last_error and new_log.last_error != old_log.last_error:
-        out.append(("px4_logs", f"PX4 log error: {new_log.last_error}", "warning", {"file": new_log.file}))
+        if after.px4_reboot.planned_link_loss:
+            # A listing as PX4 comes back from a planned reboot; the next cut
+            # lists again.
+            out.append(("px4_logs", f"PX4 log error while the flight controller reboots: {new_log.last_error}",
+                        "info", {"file": new_log.file}))
+        else:
+            out.append(("px4_logs", f"PX4 log error: {new_log.last_error}", "warning", {"file": new_log.file}))
 
+    out += _px4_link_and_reboot_changes(before, after)
+    return out
+
+
+def _judge_px4_reboot(reboot: FlightDataPx4Reboot, timeout_seconds: float = PX4_REBOOT_TIMEOUT_SECONDS) -> None:
+    """The Runtime API's view: a reboot running past the timeout is overdue."""
+    reboot.timeout_seconds = timeout_seconds
+    elapsed = reboot.elapsed_seconds
+    reboot.overdue = bool(reboot.active) and elapsed is not None and elapsed >= timeout_seconds
+
+
+def px4_reboot_stage(reboot: FlightDataPx4Reboot | None) -> str:
+    """The reboot's stage for messages: 'link dropped, waiting for PX4's heartbeat', ..."""
+    if reboot is None:
+        return "unknown"
+    return {
+        "sending": "requested",
+        "rebooting": "requested, waiting for the link to drop",
+        "returning": "link dropped, waiting for PX4's heartbeat",
+        "parameters": "heartbeat back, waiting for PX4's parameters",
+        "done": "done",
+        "failed": "failed",
+        "idle": "idle",
+    }.get(str(reboot.state), str(reboot.state).replace("_", " "))
+
+
+def annotate_px4_reboot(vehicle: Any, reboot: FlightDataPx4Reboot | None) -> None:
+    """Mark the fused vehicle state while a planned reboot runs.
+
+    The state stays what it is (stale or degraded, so dangerous commands and
+    runtime mutations stay refused); its reason names the reboot instead of a
+    bare lost link, and ``latest["px4_reboot"]`` carries the reboot, so the
+    operator sees a planned reboot rather than a fault.
+    """
+    if reboot is None or not reboot.active:
+        return
+    latest = getattr(vehicle, "latest", None)
+    if isinstance(latest, dict):
+        latest["px4_reboot"] = reboot.model_dump(mode="json")
+    if reboot.overdue:
+        prefix = (f"flight controller reboot overdue ({_seconds_text(reboot.elapsed_seconds)}, "
+                  f"{px4_reboot_stage(reboot)})")
+    else:
+        prefix = f"flight controller rebooting (planned, {px4_reboot_stage(reboot)})"
+    reason = getattr(vehicle, "degraded_reason", None)
+    if reason:
+        vehicle.degraded_reason = f"{prefix}: {reason}"
+
+
+def _seconds_text(seconds: float | None) -> str:
+    return f"{seconds:.0f} s" if isinstance(seconds, (int, float)) else "an unknown time"
+
+
+def _px4_link_and_reboot_changes(
+    before: FlightDataStatus, after: FlightDataStatus
+) -> list[tuple[str, str, str, dict[str, Any]]]:
+    """The PX4 link's loss is a warning, unless a planned reboot explains it."""
+    out: list[tuple[str, str, str, dict[str, Any]]] = []
     old_link, new_link = before.px4_link, after.px4_link
-    if old_link.connected is True and new_link.connected is False:
-        out.append(("px4_link", f"The daemon lost the PX4 link{': ' + new_link.error if new_link.error else ''}", "warning", {}))
-    elif old_link.connected is False and new_link.connected is True:
-        out.append(("px4_link", "The daemon's PX4 link is connected", "info", {}))
+    old, new = before.px4_reboot, after.px4_reboot
+    same = old.id is not None and old.id == new.id
+    details: dict[str, Any] = {"px4_reboot_id": new.id, "state": new.state} if new.id is not None else {}
+    link_error = f": {new_link.error}" if new_link.error else ""
+
+    if new.active and not (same and old.active):
+        forced = " (--force)" if new.forced else ""
+        out.append(("px4_reboot", f"Flight controller reboot requested{forced}: PX4's link drops and returns "
+                    "as part of it", "info", dict(details)))
+
+    lost = old_link.connected is True and new_link.connected is False
+    back = old_link.connected is False and new_link.connected is True
+    # The link's loss is the reboot's while it runs; its return also when the
+    # reboot finished in the same read.
+    if lost:
+        if new.planned_link_loss:
+            out.append(("px4_link", f"PX4's link dropped: the flight controller is rebooting (planned, "
+                        f"{px4_reboot_stage(new)})", "info", dict(details)))
+        else:
+            out.append(("px4_link", f"The daemon lost the PX4 link{link_error}", "warning", {}))
+    elif back:
+        if new.planned_link_loss or (same and old.planned_link_loss and new.state == "done"):
+            out.append(("px4_link", "PX4's heartbeat is back after the reboot", "info", dict(details)))
+        else:
+            out.append(("px4_link", "The daemon's PX4 link is connected", "info", {}))
+
+    if new.overdue and not (same and old.overdue):
+        out.append(("px4_reboot", f"The flight controller reboot has run {_seconds_text(new.elapsed_seconds)} "
+                    f"(timeout {_seconds_text(new.timeout_seconds)}) and PX4 is not back "
+                    f"({px4_reboot_stage(new)}); check the flight controller (power, link) or power-cycle it",
+                    "warning", dict(details)))
+
+    # Finished since the last read (or started and finished in between).
+    finished = new.state in PX4_REBOOT_FINISHED_STATES and new.id is not None and (
+        not same or old.state not in PX4_REBOOT_FINISHED_STATES
+    )
+    if finished:
+        no_link = new_link.connected is False
+        if new.state == "done":
+            out.append(("px4_reboot", f"Flight controller reboot done: PX4 is back with its parameters after "
+                        f"{_seconds_text(new.seconds)}", "info", {**details, "seconds": new.seconds}))
+            if no_link and not lost:
+                out.append(("px4_link", f"The daemon lost the PX4 link after the flight controller reboot{link_error}",
+                            "warning", {}))
+        else:
+            tail = f"; the daemon has no PX4 link{link_error}" if no_link and not lost else ""
+            out.append(("px4_reboot", f"Flight controller reboot failed after {_seconds_text(new.seconds)}: "
+                        f"{new.error or new.detail or 'unknown error'}{tail}", "warning",
+                        {**details, "seconds": new.seconds, "error": new.error}))
     return out
 
 
