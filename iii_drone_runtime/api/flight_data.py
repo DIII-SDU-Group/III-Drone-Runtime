@@ -303,12 +303,13 @@ class FlightTree:
 
     def _measure_locked(self, directory: Path) -> dict[str, Any] | None:
         try:
+            bags = _bag_directories(directory)
             signature = tuple(
                 _mtime(path)
                 for path in (
                     directory,
                     directory / FLIGHT_FILE,
-                    directory / ROSBAG_DIRECTORY,
+                    *bags,
                     directory / "px4",
                     directory / LOGS_DIRECTORY,
                 )
@@ -319,7 +320,8 @@ class FlightTree:
         if cached is not None and cached[0] == signature and _settled(cached[1]["record"]):
             return cached[1]
         record = _read_flight_file(directory / FLIGHT_FILE)
-        rosbag_size = directory_size(directory / ROSBAG_DIRECTORY) if (directory / ROSBAG_DIRECTORY).is_dir() else None
+        # Every bag folder: a recorder restart continues in rosbag_2, ...
+        rosbag_size = sum(directory_size(bag) for bag in bags) if bags else None
         row = {
             "id": directory.name,
             "date": directory.parent.name,
@@ -391,6 +393,12 @@ def _settled(record: dict[str, Any]) -> bool:
     """A flight that ended, or that a next flight followed: its bag no longer
     grows, so its size changes only with its folders (PX4 logs arriving)."""
     return bool(record.get("ended_at") or record.get("next"))
+
+
+def _bag_directories(flight: Path) -> list[Path]:
+    """``rosbag``, ``rosbag_2``, ... of a flight."""
+    pattern = re.compile(rf"{re.escape(ROSBAG_DIRECTORY)}(_\d+)?")
+    return sorted(entry for entry in flight.iterdir() if entry.is_dir() and pattern.fullmatch(entry.name))
 
 
 def _mtime(path: Path) -> int:

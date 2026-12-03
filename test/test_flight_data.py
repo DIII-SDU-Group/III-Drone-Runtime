@@ -51,6 +51,14 @@ def _event(t, name, **fields):
 # -- the flights list --------------------------------------------------------------
 
 
+def test_the_rosbag_size_covers_every_bag_folder(tmp_path):
+    flight = _flight(tmp_path, "2026-12-03_15-11-15Z", record={"ended_at": "2026-12-03T15:12:32Z"}, bag_bytes=100)
+    (flight / "rosbag_2").mkdir()
+    (flight / "rosbag_2" / "rosbag_2_0.mcap").write_bytes(b"x" * 1000)
+    flights = FlightTree(root=tmp_path, profile="opti_track").list_flights()
+    assert flights[0].rosbag_size_bytes == 1100
+
+
 def test_flights_are_listed_newest_first_with_their_record_and_sizes(tmp_path):
     _flight(
         tmp_path,
