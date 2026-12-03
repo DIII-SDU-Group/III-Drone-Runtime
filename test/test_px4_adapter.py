@@ -14,6 +14,7 @@ from iii_drone_runtime.api.px4_adapter import (
     PersistentPx4CommandAdapter,
     default_mavsdk_system_factory,
     px4_link_endpoint,
+    px4_link_mavlink_endpoint,
 )
 from iii_drone_runtime.api.state_bus import RuntimeStateBus
 from iii_drone_runtime.ros_lifecycle import RuntimeRosExecutor
@@ -337,6 +338,19 @@ def test_adapter_reconnects_to_the_shared_server_with_a_fresh_system(monkeypatch
             await adapter.stop()
 
     asyncio.run(scenario())
+
+
+def test_status_reports_the_px4_links_mavlink_endpoint(monkeypatch):
+    for name in ("III_PX4_LINK_ENDPOINT", "III_RUNTIME_API_PX4_MAVLINK_ENDPOINT"):
+        monkeypatch.delenv(name, raising=False)
+    assert px4_link_mavlink_endpoint() == "udpin://0.0.0.0:14540"
+    monkeypatch.setenv("III_RUNTIME_API_PX4_MAVLINK_ENDPOINT", "udpin://0.0.0.0:14542")
+    assert px4_link_mavlink_endpoint() == "udpin://0.0.0.0:14542"
+    monkeypatch.setenv("III_PX4_LINK_ENDPOINT", "udpin://0.0.0.0:14544")
+    status = PersistentPx4CommandAdapter(enabled=False).status()
+    assert status.mavlink_endpoint == "udpin://0.0.0.0:14544"
+    assert status.as_dict()["mavlink_endpoint"] == "udpin://0.0.0.0:14544"
+    assert status.as_dict()["endpoint"] == px4_link_endpoint()
 
 
 def test_px4_adapter_reports_degraded_when_mavlink_unavailable():

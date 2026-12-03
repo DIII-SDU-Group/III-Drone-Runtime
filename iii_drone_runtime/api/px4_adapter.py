@@ -58,6 +58,20 @@ def px4_link_endpoint(environ: dict[str, str] | None = None) -> str:
     return f"{PX4_LINK_GRPC_HOST}:{port}"
 
 
+PX4_LINK_MAVLINK_ENVIRONMENT = ("III_PX4_LINK_ENDPOINT", "III_RUNTIME_API_PX4_MAVLINK_ENDPOINT")
+PX4_LINK_DEFAULT_MAVLINK_ENDPOINT = "udpin://0.0.0.0:14540"
+
+
+def px4_link_mavlink_endpoint(environ: dict[str, str] | None = None) -> str:
+    """The MAVLink endpoint the PX4 link serves (as ``scripts/px4_link/run_px4_link.sh`` picks it)."""
+    source = os.environ if environ is None else environ
+    for name in PX4_LINK_MAVLINK_ENVIRONMENT:
+        value = (source.get(name) or "").strip()
+        if value:
+            return value
+    return PX4_LINK_DEFAULT_MAVLINK_ENDPOINT
+
+
 def _split_endpoint(endpoint: str) -> tuple[str, int]:
     text = endpoint.strip()
     for prefix in ("grpc://", "http://"):
@@ -98,6 +112,9 @@ class Px4CommandTransportStatus:
     arming_checks_passed: bool | None = None
     reconnect_attempts: int = 0
     last_error: str | None = None
+    # The PX4 link's MAVLink endpoint (``endpoint`` is its gRPC address);
+    # flight drivers check it to prove which PX4 this runtime commands.
+    mavlink_endpoint: str | None = None
 
     @property
     def command_available(self) -> bool:
@@ -107,6 +124,7 @@ class Px4CommandTransportStatus:
         return {
             "enabled": self.enabled,
             "endpoint": self.endpoint,
+            "mavlink_endpoint": self.mavlink_endpoint,
             "connected": self.connected,
             "source_availability": self.source_availability,
             "degraded_reason": self.degraded_reason,
@@ -188,6 +206,7 @@ class PersistentPx4CommandAdapter:
         self,
         *,
         endpoint: str | None = None,
+        mavlink_endpoint: str | None = None,
         enabled: bool = True,
         system_factory: MavsdkSystemFactory | None = None,
         reconnect_backoff_seconds: float = 1.0,
@@ -212,6 +231,7 @@ class PersistentPx4CommandAdapter:
         self._status = Px4CommandTransportStatus(
             enabled=enabled,
             endpoint=endpoint,
+            mavlink_endpoint=mavlink_endpoint or px4_link_mavlink_endpoint(),
             connected=False,
             source_availability=SourceAvailability.DEGRADED.value,
             degraded_reason=(
@@ -572,6 +592,7 @@ class PersistentPx4CommandAdapter:
         return Px4CommandTransportStatus(
             enabled=bool(values["enabled"]),
             endpoint=str(values["endpoint"]),
+            mavlink_endpoint=values.get("mavlink_endpoint"),
             connected=bool(values["connected"]),
             source_availability=str(values["source_availability"]),
             degraded_reason=values["degraded_reason"],

@@ -144,7 +144,9 @@ def test_login_and_auth_gated_stub_routes():
     assert service.json()["ok"] is False
 
 
-def test_cli_endpoints_and_openapi_schema():
+def test_cli_endpoints_and_openapi_schema(monkeypatch, tmp_path):
+    # No daemon here, even on a host whose system daemon runs.
+    monkeypatch.setenv("III_SYSTEM_DAEMON_SOCKET", str(tmp_path / "no-daemon.sock"))
     client = _client()
 
     readiness = client.get("/cli/readiness")
