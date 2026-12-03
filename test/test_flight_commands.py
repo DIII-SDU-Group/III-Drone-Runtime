@@ -219,6 +219,10 @@ def test_mission_and_custom_operation_activation_preconditions():
     assert on_cable_blocked.disabled_reasons(CommandId.MISSION_ACTIVATE.value) == [
         "mission activation is disabled while the vehicle is on cable 7"
     ]
+    assert on_cable_blocked.disabled_reasons(CommandId.PX4_TAKEOFF.value) == [
+        "PX4 takeoff is disabled while the vehicle is on cable 7; use the cable takeoff"
+    ]
+    assert _gate().disabled_reasons(CommandId.PX4_TAKEOFF.value) == []
 
     custom_blocked = _gate(
         operation=OperationDomainState(

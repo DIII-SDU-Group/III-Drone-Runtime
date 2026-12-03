@@ -414,9 +414,18 @@ class FlightCommandGate:
 
     def _takeoff_reasons(self) -> list[str]:
         vehicle = self.vehicle_state_provider.state()
+        reasons = []
         if vehicle.armed is not True:
-            return ["takeoff requires the vehicle to already be armed"]
-        return []
+            reasons.append("takeoff requires the vehicle to already be armed")
+        # A PX4 take-off climbs straight up against a closed gripper; the
+        # cable take-off is the only way off a cable.
+        awareness = self.awareness_state_provider() if self.awareness_state_provider else None
+        if awareness is not None and awareness.on_cable is True:
+            cable = "" if awareness.on_cable_id is None else f" {awareness.on_cable_id}"
+            reasons.append(
+                f"PX4 takeoff is disabled while the vehicle is on cable{cable}; use the cable takeoff"
+            )
+        return reasons
 
     def _land_reasons(self) -> list[str]:
         vehicle = self.vehicle_state_provider.state()
