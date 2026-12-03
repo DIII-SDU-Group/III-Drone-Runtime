@@ -407,6 +407,15 @@ class FlightCommandGate:
         reasons = []
         if vehicle.arming_checks_passed is not True:
             reasons.append("PX4 arming checks have not passed")
+        # PX4 reselects the last armable mode on disarm, so a flight that
+        # ended from Custom Operation leaves it selected. Armed on the ground
+        # it holds a hover setpoint at ground level: the motors spool up and
+        # PX4 believes it is flying. Arming on a cable is the cable take-off.
+        awareness = self.awareness_state_provider() if self.awareness_state_provider else None
+        if vehicle.nav_state == "custom_operation" and not (awareness is not None and awareness.on_cable is True):
+            reasons.append(
+                "Custom Operation is still selected from the last flight; select Hold (iii px4 hold) before arming"
+            )
         clock = self.clock_state_provider() if self.clock_state_provider else None
         if clock is not None and clock.applicable and not clock.settled:
             reasons.append(f"onboard clock is not settled: {clock.detail}")

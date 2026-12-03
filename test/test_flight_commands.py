@@ -188,6 +188,27 @@ def test_flight_command_gating_matrix_exposes_disabled_reasons():
     ]
     assert preflight_blocked.disabled_reasons(CommandId.PX4_HOLD.value) == []
 
+    leftover_custom_operation = _gate(
+        vehicle=_vehicle(armed=False, in_air=False, nav_state="custom_operation")
+    )
+    assert leftover_custom_operation.disabled_reasons(CommandId.PX4_ARM.value) == [
+        "Custom Operation is still selected from the last flight; select Hold (iii px4 hold) before arming"
+    ]
+    assert leftover_custom_operation.disabled_reasons(CommandId.PX4_HOLD.value) == []
+
+    on_cable_custom_operation = _gate(
+        vehicle=_vehicle(armed=False, in_air=False, nav_state="custom_operation"),
+        awareness=DroneAwarenessState(
+            freshness="fresh",
+            source_availability="available",
+            degraded_reason=None,
+            drone_location="on_cable",
+            on_cable=True,
+            on_cable_id=7,
+        ),
+    )
+    assert on_cable_custom_operation.disabled_reasons(CommandId.PX4_ARM.value) == []
+
 
 def test_mission_and_custom_operation_activation_preconditions():
     mission_blocked = _gate(
