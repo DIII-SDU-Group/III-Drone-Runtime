@@ -40,13 +40,23 @@ INTENT_COMMANDS = {
         {"cable_charging"},
         True,
     ),
-    # The OptiTrack flight cycle hovers in its takeoff mode until the
-    # operator proceeds (it lands after 60 s without).
+    # The OptiTrack and field flight cycles hover in their takeoff mode until
+    # the operator proceeds (they land after 60 s without). Each mission has
+    # its own service; the active mode picks it (PROCEED_SERVICES).
     CommandId.MISSION_PROCEED.value: (
         "/mission/opti_track/proceed",
-        {"ot_cycle_takeoff"},
+        {"ot_cycle_takeoff", "field_cycle_takeoff"},
         True,
     ),
+}
+
+# Intents whose service depends on the active mode: {command: {mode: service}}.
+# A mode not listed uses the service in INTENT_COMMANDS.
+MODE_INTENT_SERVICES = {
+    CommandId.MISSION_PROCEED.value: {
+        "ot_cycle_takeoff": "/mission/opti_track/proceed",
+        "field_cycle_takeoff": "/mission/field/proceed",
+    },
 }
 
 
@@ -131,6 +141,7 @@ class MissionIntentCommandHandlers:
                 f"{request.command_id} is not valid during mission phase '{active_mode or 'none'}'",
                 ErrorCode.FORBIDDEN,
             )
+        service_name = MODE_INTENT_SERVICES.get(request.command_id, {}).get(active_mode, service_name)
         value = fixed_value if fixed_value is not None else bool(request.parameters.get("value", True))
         sequence_before = _onboard_intent_sequence(mission, service_name)
         try:

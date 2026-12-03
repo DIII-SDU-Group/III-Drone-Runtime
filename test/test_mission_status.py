@@ -541,3 +541,57 @@ def test_corridor_geometry_does_not_gate_a_mission_without_an_inspection_start()
 
     assert state.latest["activation_rejections"] == []
     assert state.latest["activation_allowed"] is True
+
+
+def _ready_status(**fields):
+    return SimpleNamespace(
+        **_catalog_identity(),
+        mission_active=False,
+        mission_state_label="ready",
+        required_modes=["inspection_demo"],
+        registered_modes=["inspection_demo"],
+        owned_mode="field_hover",
+        modes=[_mode("field_hover", "Field Hover", 31)],
+        control_owner="",
+        ready=True,
+        degraded=False,
+        degraded_reasons=[],
+        required_modes_registered=True,
+        **fields,
+    )
+
+
+def test_a_missing_capability_is_an_exact_mission_activation_rejection():
+    # The camera is missing: the executor reports the selected mission's
+    # missing perception; the GUI start is refused with the same reason.
+    reason = (
+        "mission inspection-production needs perception, which is not active "
+        "(cable_camera_manager: inactive); see `iii system status`"
+    )
+    cache = MissionStatusCache()
+    cache.set_system_running(True)
+    cache.handle_message(
+        _ready_status(
+            required_capabilities=["overview", "payload", "perception"],
+            missing_capabilities=["perception"],
+            capability_reason=reason,
+        )
+    )
+
+    state = cache.state()
+
+    assert state.latest["activation_rejections"] == [reason]
+    assert state.latest["activation_allowed"] is False
+    assert state.latest["missing_capabilities"] == ["perception"]
+    assert state.latest["required_capabilities"] == ["overview", "payload", "perception"]
+
+
+def test_a_mission_needing_no_capability_is_not_gated_on_them():
+    cache = MissionStatusCache()
+    cache.set_system_running(True)
+    cache.handle_message(_ready_status(required_capabilities=[], missing_capabilities=[], capability_reason=""))
+
+    state = cache.state()
+
+    assert state.latest["activation_rejections"] == []
+    assert state.latest["activation_allowed"] is True

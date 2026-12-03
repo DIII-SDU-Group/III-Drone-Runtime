@@ -122,6 +122,15 @@ class MissionStatusCache:
             activation_rejections.append("required mission modes are not registered")
         if getattr(message, "degraded", False):
             activation_rejections.extend(degraded_reasons)
+        # The selected mission needs a capability (payload, perception,
+        # overview) whose entities are not active: the executor refuses it,
+        # so the GUI start is refused here with the same reason.
+        missing_capabilities = list(getattr(message, "missing_capabilities", []) or [])
+        if missing_capabilities:
+            activation_rejections.append(
+                getattr(message, "capability_reason", "")
+                or "the selected mission needs " + ", ".join(missing_capabilities) + ", which is not active"
+            )
         if not specification.catalog_ready:
             activation_rejections.append("installed mission catalog is not ready")
         if specification.catalog_ready and (not specification.catalog_hash or not specification.entry_hash):
@@ -151,6 +160,8 @@ class MissionStatusCache:
             "ready": getattr(message, "ready", False),
             "degraded": getattr(message, "degraded", False),
             "degraded_reasons": degraded_reasons,
+            "required_capabilities": list(getattr(message, "required_capabilities", []) or []),
+            "missing_capabilities": missing_capabilities,
             "activation_allowed": not activation_rejections,
             "activation_rejections": activation_rejections,
             "inspection_start_eligibility": (

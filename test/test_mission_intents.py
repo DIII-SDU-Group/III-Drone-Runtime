@@ -325,3 +325,26 @@ def test_timed_out_proceed_is_confirmed_from_onboard_status_like_the_other_inten
     assert response.accepted is True
     assert response.result["intent"]["confirmed_by"] == "mission_status"
     assert service.calls == [("/mission/opti_track/proceed", True)]
+
+
+FIELD_CYCLE_MODES = ("field_cycle_takeoff", "field_cycle_shuttle", "field_cycle_land")
+
+
+def test_field_proceed_goes_to_the_field_cycle_service():
+    service = _IntentService()
+    client = _client("field_cycle_takeoff", service, profile="real", mode_keys=FIELD_CYCLE_MODES)
+
+    proceed = _intent(client, CommandId.MISSION_PROCEED.value, "proceed")
+
+    assert proceed["accepted"] is True
+    assert service.calls == [("/mission/field/proceed", True)]
+
+
+def test_field_proceed_is_invalid_outside_the_field_takeoff_mode():
+    service = _IntentService()
+    client = _client("field_cycle_shuttle", service, profile="real", mode_keys=FIELD_CYCLE_MODES)
+
+    response = _intent(client, CommandId.MISSION_PROCEED.value, "proceed")
+
+    assert response["accepted"] is False
+    assert service.calls == []
