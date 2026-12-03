@@ -145,7 +145,9 @@ class RuntimeProfilePolicy:
                 sorted(FLIGHT_BASICS_CUSTOM_OPERATIONS & SUPPORTED_OPERATIONS) if restricted else None
             ),
             # Lab missions may arm the aircraft themselves when their spec
-            # allows it; field and simulation profiles start missions airborne.
+            # allows it. Elsewhere only missions that require no payload,
+            # perception or overview may (the flight basics; the Runtime API
+            # checks the selected mission), the others start airborne.
             disarmed_mission_activation=restricted,
         )
 

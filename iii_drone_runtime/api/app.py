@@ -186,6 +186,28 @@ from .system_adapter import RuntimeSystemAdapter
 from ..ros_lifecycle import RuntimeRosExecutor
 from ..async_runtime import run_blocking_refresh_periodically
 
+# The preflight items that are evidence for a mission capability
+# (mission specification required_capabilities).
+PREFLIGHT_ITEM_CAPABILITIES = {
+    "perception": "perception",
+    "powerline": "overview",
+    "pylons": "overview",
+    "start_geometry": "overview",
+    "payload": "payload",
+}
+EVERY_MISSION_CAPABILITY = ("payload", "perception", "overview")
+
+
+def mission_required_capabilities(
+    state: MissionDomainState, *, unknown: tuple[str, ...] = EVERY_MISSION_CAPABILITY
+) -> set[str]:
+    """The selected mission's required capabilities; ``unknown`` while not reported."""
+    required = (getattr(state, "latest", None) or {}).get("required_capabilities")
+    if not isinstance(required, list):
+        return set(unknown)
+    return {str(capability) for capability in required}
+
+
 def require_inspection_preflight(state: MissionDomainState) -> dict[str, object]:
     """Reject activation unless every server-derived hard gate currently passes."""
     preflight = state.preflight
@@ -723,9 +745,11 @@ def create_app(
         )
         state = runtime_mission_status.state()
         latest = dict(state.latest)
+        # Stored overviews are evidence for a mission that requires them only.
         latest["overview_rejections"] = (
             runtime_perception_status.mission_overview_rejections()
             if runtime_capabilities.overviews_available
+            and "overview" in mission_required_capabilities(state)
             else []
         )
         state.latest = latest
@@ -1005,6 +1029,7 @@ def create_app(
                 detail="onboard autonomy continues if this link is lost",
             ),
         ]
+        items = mission_scoped_preflight_items(items, state, vehicle)
         if runtime_external_vision.enabled:
             # Indoors PX4 positions from external vision and the profile has
             # no payload or perception: there is no GPS, overview, powerline,
@@ -1043,6 +1068,36 @@ def create_app(
         )
         return state
 
+    def mission_scoped_preflight_items(
+        items: list[InspectionPreflightItem],
+        state: MissionDomainState,
+        vehicle: VehicleDomainState,
+    ) -> list[InspectionPreflightItem]:
+        """The gates the selected mission needs.
+
+        The payload, perception, overview and inspection-start items are
+        evidence for missions that require those capabilities; for a mission
+        that does not (the flight-basics missions) they stay advisory. A mode
+        whose mission starts it on the ground needs the aircraft ready to arm
+        instead of armed and airborne.
+        """
+        required = mission_required_capabilities(state)
+        scoped = []
+        for item in items:
+            capability = PREFLIGHT_ITEM_CAPABILITIES.get(item.key)
+            if capability is not None and capability not in required and item.hard_gate:
+                item = item.model_copy(update={
+                    "hard_gate": False,
+                    "detail": "; ".join(filter(None, [
+                        item.detail,
+                        f"advisory: the selected mission does not require {capability}",
+                    ])),
+                })
+            scoped.append(item)
+        if runtime_flight_gate.disarmed_ground_start(vehicle, state, state.latest.get("owned_mode")):
+            scoped = [ready_to_arm_item(vehicle) if item.key == "air_state" else item for item in scoped]
+        return scoped
+
     def ready_to_arm_item(vehicle: VehicleDomainState) -> InspectionPreflightItem:
         problems = [
             problem
@@ -1077,12 +1132,18 @@ def create_app(
     def disarmed_mission_activation_allowed(
         mission: MissionDomainState, mode_key: str
     ) -> bool:
-        """opti_track only: the selected mission lets this mode start disarmed."""
-        return runtime_capabilities.disarmed_mission_activation and (
-            runtime_mode_activation.allows_disarmed_activation(
-                mission.specification, mode_key
-            )
-        )
+        """The selected mission lets this mode start disarmed, on the ground.
+
+        On opti_track (lab missions), and on every profile for a mission that
+        requires no payload, perception or overview (the flight-basics
+        missions, e.g. field-cycle taking off by itself). The inspection and
+        cable missions' modes never start disarmed from here.
+        """
+        if not runtime_capabilities.disarmed_mission_activation and mission_required_capabilities(
+            mission, unknown=("unknown",)
+        ):
+            return False
+        return runtime_mode_activation.allows_disarmed_activation(mission.specification, mode_key)
 
     def storage_detail(flight_data: FlightDataStatus | None) -> str:
         if flight_data is None:
