@@ -154,16 +154,15 @@ flight. Otherwise the Runtime API only reads:
 
 - Status: once a second the runtime reads the daemon's `flight_data` status
   (`{"command": "flight_data_status"}`: the open flight, the recording, the
-  PX4 link, the PX4 log download, the auto stop and the storage) and publishes
+  PX4 link, the PX4 logs and the storage) and publishes
   it as the `flight_data` domain (`GET /flight-data/status`) together with the
   flights read from the tree, newest first (`GET /flight-data/flights`: start,
   end or cut off, flown or not, takeoffs, airborne time, missions, PX4 logs and
   their state, bag and total size). Closed flights are measured once and again
   only when their folders change. Changes become operator events:
   `flight_data` (flight opened/closed, a disarm held open by a mission or the
-  gripper on the cable), `recording`, `px4_logs` (the newest log blocking,
-  staged, failed), `auto_stop` (what the daemon stopped and kept) and
-  `px4_link`.
+  gripper on the cable), `recording`, `px4_logs` (a download holding arming,
+  a log pulled, the rotation warning, missing logs, errors) and `px4_link`.
 - Timeline: `GET /flight-data/flights/{id}/timeline` returns the flight's
   `timeline.jsonl` events and the segments derived from them: ground before the
   first arm, each airborne stretch (takeoff to landing), each mission run and
