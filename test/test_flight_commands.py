@@ -1129,7 +1129,8 @@ def test_runtime_hold_sends_only_px4_hold_and_records_interruption_warning():
         system_factory=lambda endpoint: system,
         reconnect_backoff_seconds=0.01,
     )
-    ros_state = RosPx4StateCache()
+    # App start-up on a loaded machine can outlast the default 3 s window.
+    ros_state = RosPx4StateCache(stale_after_seconds=60.0)
     ros_state.handle_vehicle_status_message(
         SimpleNamespace(
             ARMING_STATE_ARMED=2,

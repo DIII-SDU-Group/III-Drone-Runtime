@@ -349,6 +349,41 @@ class MissionStatusCache:
         )
 
 
+def reconcile_mission_activity(
+    state: MissionDomainState,
+    *,
+    px4_mode: str,
+    executor_in_charge: int | None,
+) -> MissionDomainState:
+    """Correct a reported active mission that PX4 no longer runs.
+
+    The executor stays in charge while it runs PX4's own Land or Takeoff
+    inside a mission (nav "land"/"takeoff"), so the nav state alone is not
+    evidence that the mission ended. PX4's executor in charge is: 0 means
+    the autopilot (a pilot or operator mode switch ended the executor's
+    run). The nav state decides only when that is unknown.
+    """
+    if state.latest.get("mission_active") is not True and state.mission_state != "active":
+        return state
+    if not px4_mode or px4_mode == "mission":
+        return state
+    if executor_in_charge is not None:
+        if executor_in_charge != 0:
+            return state
+        reason = f"no PX4 mode executor in charge (nav {px4_mode})"
+    else:
+        reason = f"PX4 nav state {px4_mode}"
+    latest = dict(state.latest)
+    latest["reported_mission_active"] = latest.get("mission_active")
+    latest["mission_active"] = False
+    latest["reconciled_from_px4_nav_state"] = px4_mode
+    latest["reconciled_reason"] = reason
+    state.latest = latest
+    if state.mission_state == "active":
+        state.mission_state = "idle"
+    return state
+
+
 def _message_timestamp(message) -> datetime | None:
     stamp = getattr(message, "stamp", None)
     if stamp is None:

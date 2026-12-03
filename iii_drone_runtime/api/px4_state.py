@@ -56,6 +56,8 @@ class RosPx4BridgeStatus:
     nav_state: str | None = None
     nav_state_id: int | None = None
     failsafe: bool | None = None
+    # PX4's mode executor in charge (0: the autopilot itself).
+    executor_in_charge: int | None = None
     raw: dict[str, Any] = field(default_factory=dict)
     telemetry: dict[str, Any] = field(default_factory=dict)
 
@@ -71,6 +73,7 @@ class RosPx4BridgeStatus:
             "nav_state": self.nav_state,
             "nav_state_id": self.nav_state_id,
             "failsafe": self.failsafe,
+            "executor_in_charge": self.executor_in_charge,
             "raw": self.raw,
             "telemetry": self.telemetry,
         }
@@ -173,6 +176,7 @@ class RosPx4StateCache:
         self._nav_state: str | None = None
         self._nav_state_id: int | None = None
         self._failsafe: bool | None = None
+        self._executor_in_charge: int | None = None
         self._raw: dict[str, Any] = {}
         self._telemetry: dict[str, Any] = {}
         self._telemetry_at: dict[str, datetime] = {}
@@ -244,6 +248,7 @@ class RosPx4StateCache:
             self._nav_state = nav_state
             self._nav_state_id = nav_state_id
             self._failsafe = failsafe
+            self._executor_in_charge = _optional_int(message, "executor_in_charge")
             self._raw["vehicle_status"] = _message_fields(
                 message,
                 [
@@ -363,6 +368,7 @@ class RosPx4StateCache:
                 nav_state=self._nav_state,
                 nav_state_id=self._nav_state_id,
                 failsafe=self._failsafe,
+                executor_in_charge=self._executor_in_charge,
                 raw=dict(self._raw),
                 telemetry={**self._telemetry, "source_timestamps": {key: value.isoformat() for key, value in self._telemetry_at.items()}},
             )
@@ -385,6 +391,7 @@ class RosPx4StateCache:
                 nav_state=status.nav_state,
                 nav_state_id=status.nav_state_id,
                 failsafe=status.failsafe,
+                executor_in_charge=status.executor_in_charge,
                 raw=status.raw,
                 telemetry=status.telemetry,
             )

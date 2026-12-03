@@ -56,8 +56,11 @@ def _command_status(**overrides):
     return Px4CommandTransportStatus(**values)
 
 
-def _ros_cache(*, armed=True, in_air=True, nav_state=4, failsafe=False):
-    cache = RosPx4StateCache()
+def _ros_cache(*, armed=True, in_air=True, nav_state=4, failsafe=False, executor_in_charge=0,
+               stale_after_seconds=3.0):
+    # A test that starts the whole app passes a longer window: start-up on a
+    # loaded machine can outlast 3 s and age the status into staleness.
+    cache = RosPx4StateCache(stale_after_seconds=stale_after_seconds)
     cache.handle_vehicle_status_message(
         SimpleNamespace(
             ARMING_STATE_ARMED=2,
@@ -72,6 +75,7 @@ def _ros_cache(*, armed=True, in_air=True, nav_state=4, failsafe=False):
             arming_state=2 if armed else 1,
             nav_state=nav_state,
             failsafe=failsafe,
+            executor_in_charge=executor_in_charge,
             valid_nav_states_mask=(1 << 28) - 1,
             can_set_nav_states_mask=(1 << 28) - 1,
         )
@@ -245,6 +249,7 @@ def test_fused_px4_state_prefers_ros_fields_and_exposes_source_diagnostics():
     assert state.failsafe is False
     assert state.latest["command_transport"]["connected"] is True
     assert state.latest["ros_uxrce"]["available"] is True
+    assert state.latest["ros_uxrce"]["executor_in_charge"] == 0
     assert state.latest["disagreements"] == []
 
 
@@ -376,7 +381,7 @@ def test_runtime_api_labels_registered_custom_operation_external_mode():
         system_factory=lambda endpoint: system,
         reconnect_backoff_seconds=0.01,
     )
-    ros_state = _ros_cache(nav_state=27)
+    ros_state = _ros_cache(nav_state=27, stale_after_seconds=60.0)
     operation_status = CustomOperationStatusCache()
     operation_status.handle_message(
         SimpleNamespace(
@@ -438,7 +443,7 @@ def test_runtime_api_preserves_mission_through_all_registered_cycle_modes(nav_st
         px4_adapter=_FakeCommandAdapter(_command_status(
             nav_state="unknown", flight_mode="UNKNOWN",
         )),
-        px4_ros_state=_ros_cache(nav_state=nav_state),
+        px4_ros_state=_ros_cache(nav_state=nav_state, stale_after_seconds=60.0),
         mission_status=cache,
     ))
     vehicle = client.get("/vehicle/status").json()
@@ -463,7 +468,7 @@ def test_runtime_api_exposes_fused_vehicle_status_and_rejects_dangerous_px4_comm
         reconnect_backoff_seconds=0.01,
         stale_after_seconds=30.0,
     )
-    ros_state = _ros_cache(armed=False, in_air=False, nav_state=4)
+    ros_state = _ros_cache(armed=False, in_air=False, nav_state=4, stale_after_seconds=60.0)
     app = create_app(
         settings=RuntimeApiSettings(
             runtime_id="test-runtime",

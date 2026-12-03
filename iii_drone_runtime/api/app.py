@@ -115,7 +115,7 @@ from .flight_data_monitor import (
 from .iii_state import IiiLifecycle
 from .logs import LOGS, LogSession, LogSourceProvider, resolve_log_session
 from .map_state import RuntimeMapAggregator
-from .mission_status import MissionStatusCache
+from .mission_status import MissionStatusCache, reconcile_mission_activity
 from .mission_catalog import (
     MissionCatalogSelectionGate,
     MissionCatalogServiceAdapter,
@@ -196,6 +196,13 @@ PREFLIGHT_ITEM_CAPABILITIES = {
     "payload": "payload",
 }
 EVERY_MISSION_CAPABILITY = ("payload", "perception", "overview")
+
+
+def _executor_in_charge(value: object) -> int | None:
+    try:
+        return None if value is None else int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def mission_required_capabilities(
@@ -753,16 +760,17 @@ def create_app(
             else []
         )
         state.latest = latest
-        mode = px4_mode_label()
-        if mode and mode != "mission":
-            latest = dict(state.latest)
-            latest["reported_mission_active"] = latest.get("mission_active")
-            latest["mission_active"] = False
-            latest["reconciled_from_px4_nav_state"] = mode
-            if state.mission_state == "active":
-                state.mission_state = "idle"
-            state.latest = latest
         vehicle = runtime_px4_state.state()
+        ros_vehicle = vehicle.latest.get("ros_uxrce", {}) if isinstance(vehicle.latest, dict) else {}
+        state = reconcile_mission_activity(
+            state,
+            px4_mode=px4_mode_label(),
+            executor_in_charge=(
+                _executor_in_charge(ros_vehicle.get("executor_in_charge"))
+                if isinstance(ros_vehicle, dict) and ros_vehicle.get("available") is True
+                else None
+            ),
+        )
         powerline = runtime_perception_status.powerline_state()
         # Read once a second by the lifecycle tick; read here only when that
         # has not happened (a gate must not wait on a silent daemon).
