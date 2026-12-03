@@ -129,3 +129,42 @@ def test_flight_data_status_and_a_coded_refusal(tmp_path, monkeypatch):
         server.shutdown()
         server.server_close()
         thread.join(timeout=1.0)
+
+
+class _RebootHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        request = json.loads(self.rfile.readline().decode("utf-8"))
+        refusal = {"code": "III_RUNNING", "reason": "III's flight stack is running", "resolve": "stop III",
+                   "overridable": False}
+        if request["command"] == "px4_reboot_status":
+            response = {"ok": True, "result": {"px4_reboot": {"active": True, "state": "returning", "id": 3}}}
+        elif request.get("check"):
+            response = {"ok": True, "result": {"allowed": False, "refusals": [refusal], "iii_running": ["a"]}}
+        elif request.get("force"):
+            response = {"ok": True, "result": {"allowed": True, "refusals": [], "px4_reboot": {"state": "sending"}}}
+        else:
+            response = {"ok": False, "code": "PX4_REBOOT_REFUSED", "error": refusal["reason"],
+                        "refusals": [refusal], "iii_running": ["a"]}
+        self.wfile.write((json.dumps(response) + "\n").encode("utf-8"))
+
+
+def test_px4_reboot_requests_and_refusals_come_back_as_replies(tmp_path, monkeypatch):
+    socket_path = tmp_path / "daemon.sock"
+    monkeypatch.setenv("III_SYSTEM_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("III_SYSTEM_DAEMON_SOCKET", str(socket_path))
+    server = socketserver.ThreadingUnixStreamServer(str(socket_path), _RebootHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = DaemonClient()
+        check = client.px4_reboot(check=True)
+        assert check["ok"] is True and check["result"]["allowed"] is False
+        refused = client.px4_reboot()
+        assert refused["ok"] is False and refused["code"] == "PX4_REBOOT_REFUSED"
+        assert refused["refusals"][0]["code"] == "III_RUNNING" and refused["iii_running"] == ["a"]
+        assert client.px4_reboot(force=True)["result"]["px4_reboot"] == {"state": "sending"}
+        assert client.px4_reboot_status() == {"active": True, "state": "returning", "id": 3}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=1.0)

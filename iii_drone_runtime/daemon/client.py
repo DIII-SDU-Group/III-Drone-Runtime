@@ -235,6 +235,26 @@ class DaemonClient:
         except DaemonCommandRefused as exc:
             return {"ok": False, "code": exc.code, "error": str(exc)}
 
+    def px4_reboot(self, *, force: bool = False, check: bool = False) -> dict:
+        """Ask the daemon to reboot the flight controller (``check``: only its refusals).
+
+        Answered at once with the daemon's reply as-is: ``{"ok": true,
+        "result": {"allowed", "refusals", "px4_reboot", ...}}`` or ``{"ok":
+        false, "code", "error", "refusals", ...}``.
+        """
+        request = {"command": "px4_reboot", "force": bool(force), "check": bool(check)}
+        try:
+            return {"ok": True, "result": self._request(request, timeout_sec=5.0)}
+        except DaemonCommandRefused as exc:
+            return {**exc.response, "ok": False, "code": exc.code, "error": str(exc)}
+
+    def px4_reboot_status(self) -> dict:
+        """The running or last flight controller reboot."""
+        result = self._request({"command": "px4_reboot_status"}, timeout_sec=2.0)
+        if isinstance(result, dict) and isinstance(result.get("px4_reboot"), dict):
+            return result["px4_reboot"]
+        return result
+
     def list_nodes(self) -> list[str]:
         return self._request({"command": "list_nodes"})["managed_nodes"]
 

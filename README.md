@@ -131,9 +131,23 @@ MAVLink endpoint and serves gRPC on `127.0.0.1:50051`
 (`III_PX4_LINK_GRPC_PORT`). It keeps running through Runtime API and system
 daemon restarts. The Runtime API (`api/px4_adapter.py`) is one of its clients,
 for flight commands (arm, takeoff, land, Hold), the GUI's telemetry and PX4
-parameters (the baseline check and apply, and the flight controller reboot that
-follows an apply); it never starts a `mavsdk_server` of its own. A lost link is
-retried with a fresh MAVSDK `System` on the same server.
+parameters (the baseline check and apply); it never starts a `mavsdk_server`
+of its own. A lost link is retried with a fresh MAVSDK `System` on the same
+server.
+
+The flight controller reboot (`iii px4 reboot`, `api/px4_reboot.py`) is sent
+by the system daemon through the same link (daemon command `px4_reboot`).
+`GET /cli/px4/reboot` lists every refusal without rebooting, `POST
+/cli/px4/reboot` (`{"force": false}`) reboots, and `GET
+/cli/px4/reboot/status` follows the reboot. The Runtime API adds its fused
+vehicle gate (`--force` overrides only a state that cannot be read, never
+armed or in flight) and refuses while a baseline is being written. The daemon
+refuses unless PX4 reports disarmed and landed, no mission, custom operation,
+PX4 log download or lifecycle command runs, and III's flight stack is
+stopped. A baseline apply reboots through the same path; when that path
+refuses, the apply still writes and verifies the parameters and reports
+`reboot_needed` with the reason. While a reboot runs, a baseline apply is
+refused.
 `III_RUNTIME_API_PX4_ENABLED=0` turns the client off.
 
 ## Flight Data

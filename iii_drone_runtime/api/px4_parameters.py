@@ -66,8 +66,13 @@ class Px4ParameterBaseline:
         simulated_px4: bool | None = None,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        rebooter: Callable[[], dict[str, Any]] | None = None,
     ):
         self.profile = profile
+        # Reboots through the system daemon's PX4 link with the flight
+        # controller reboot's refusals (``px4_reboot.Px4Reboot.reboot_and_wait``);
+        # without it the adapter reboots directly.
+        self.rebooter = rebooter
         self.adapter = adapter
         self.directory = directory or default_baseline_directory()
         self.ros_domain_id = _stack_domain() if ros_domain_id is None else ros_domain_id
@@ -171,6 +176,10 @@ class Px4ParameterBaseline:
     def rejection_reason(self) -> str | None:
         return self.state()["rejection"]
 
+    def applying(self) -> bool:
+        """A baseline is being written (a flight controller reboot waits)."""
+        return self._apply_lock.locked()
+
     def apply(self) -> dict[str, Any]:
         """Write the differing parameters, reboot the flight controller, verify.
 
@@ -205,11 +214,30 @@ class Px4ParameterBaseline:
                 )
             # PX4 saves changed parameters on its own shortly after a write.
             self._sleep(_AUTOSAVE_SETTLE_SECONDS)
-            self.adapter.run_blocking(lambda adapter: adapter.reboot_flight_controller())
-            self._wait_connected(False, _REBOOT_DROP_TIMEOUT_SECONDS, "did not reboot")
-            self._wait_connected(
-                True, _REBOOT_RETURN_TIMEOUT_SECONDS, "did not come back after its reboot"
-            )
+            if self.rebooter is not None:
+                outcome = self.rebooter()
+                if not outcome.get("rebooted"):
+                    if not outcome.get("refused"):
+                        raise RuntimeError(
+                            "the parameters were written, but the flight controller reboot "
+                            f"failed: {outcome.get('reason')}"
+                        )
+                    # Written and read back; the reboot is left to `iii px4 reboot`.
+                    return {
+                        "profile": self.profile,
+                        "changed": differences,
+                        "rebooted": False,
+                        "matches": True,
+                        "reboot_needed": True,
+                        "reboot_refused": outcome.get("reason"),
+                        "reboot_refusals": outcome.get("refusals") or [],
+                    }
+            else:
+                self.adapter.run_blocking(lambda adapter: adapter.reboot_flight_controller())
+                self._wait_connected(False, _REBOOT_DROP_TIMEOUT_SECONDS, "did not reboot")
+                self._wait_connected(
+                    True, _REBOOT_RETURN_TIMEOUT_SECONDS, "did not come back after its reboot"
+                )
             after = self._verify_after_reboot(baseline)
             if after:
                 raise RuntimeError(

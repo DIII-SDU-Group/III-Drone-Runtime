@@ -174,6 +174,7 @@ from .px4_state import (
 )
 from .runtime_commands import RuntimeCommandHandlers
 from .px4_parameters import Px4ParameterBaseline
+from .px4_reboot import COMMAND_ID as PX4_REBOOT_COMMAND_ID, Px4Reboot
 from .safety import RuntimeMutationGate, vehicle_safety_state
 from .session import SessionMetadata
 from .session_logs import RuntimeSessionLogs
@@ -380,6 +381,7 @@ def create_app(
     configuration_adapter: ConfigurationServerAdapter | None = None,
     px4_adapter: PersistentPx4CommandAdapter | None = None,
     px4_parameter_baseline: Px4ParameterBaseline | None = None,
+    px4_reboot: Px4Reboot | None = None,
     px4_ros_state: RosPx4StateCache | None = None,
     px4_state_provider: FusedPx4StateProvider | None = None,
     drone_awareness: DroneAwarenessCache | None = None,
@@ -548,8 +550,23 @@ def create_app(
             profile=runtime_settings.profile,
             state_provider=lambda: vehicle_safety_state(runtime_px4_state.state()),
         )
+    # The flight controller reboot goes through the system daemon, which
+    # owns the PX4 link (iii px4 reboot); the Runtime API adds its own
+    # vehicle gate and the parameter baseline's write lock.
+    runtime_px4_reboot = px4_reboot or Px4Reboot(
+        daemon=getattr(runtime_system, "daemon_client", None),
+        vehicle_reason=lambda: RuntimeMutationGate(
+            vehicle_safety_state(runtime_px4_state.state())
+        ).rejection_reason(PX4_REBOOT_COMMAND_ID),
+        baseline_applying=lambda: bool(
+            getattr(runtime_px4_baseline, "applying", lambda: False)()
+        ),
+    )
     runtime_px4_baseline = px4_parameter_baseline or Px4ParameterBaseline(
-        profile=runtime_settings.profile, adapter=runtime_px4_adapter
+        profile=runtime_settings.profile,
+        adapter=runtime_px4_adapter,
+        # Its reboot takes the same path, with the same refusals.
+        rebooter=lambda: runtime_px4_reboot.reboot_and_wait(),
     )
     runtime_drone_awareness = drone_awareness or DroneAwarenessCache()
     runtime_mdns_advertiser = mdns_advertiser
@@ -2400,6 +2417,9 @@ def create_app(
             # The apply reboots the flight controller: never while the log
             # PX4 closed at the last cut still downloads.
             reason = runtime_flight_data.px4_log_blocking_reason()
+        if reason is None:
+            # Nor while the flight controller reboots already.
+            reason = runtime_px4_reboot.active_reason()
         result: dict = {}
         if reason is None:
             try:
@@ -2417,6 +2437,56 @@ def create_app(
             details=result or None,
         )
         return {"accepted": reason is None, "message": reason, "result": result}
+
+    @app.get("/cli/px4/reboot")
+    def cli_px4_reboot_state() -> dict:
+        """Whether the flight controller may reboot now (``iii px4 reboot``).
+
+        ``{"allowed", "refusals": [{"code", "reason", "resolve",
+        "overridable"}], "blocking", "iii_running", "px4_reboot"}``; nothing
+        is sent to PX4.
+        """
+
+        return runtime_px4_reboot.state()
+
+    @app.post("/cli/px4/reboot")
+    def cli_px4_reboot(body: dict = Body(default_factory=dict)) -> dict:
+        """Reboot the flight controller through the system daemon's PX4 link.
+
+        Body: ``{"force": false}``. Refused unless the aircraft is provably
+        disarmed and landed (``force`` overrides only a state that cannot be
+        read), no mission, custom operation, PX4 log download, parameter
+        baseline write or lifecycle command runs, and III's flight stack is
+        stopped. Answers at once; ``/cli/px4/reboot/status`` follows it.
+        """
+
+        force = bool(body.get("force")) if isinstance(body, dict) else False
+        request_id = f"cli-{uuid.uuid4()}"
+        event_log.record_command_request(
+            command_id=PX4_REBOOT_COMMAND_ID,
+            request_id=request_id,
+            source=EventSource.RUNTIME,
+            client_label="remote-cli",
+            mutating=True,
+        )
+        reply = runtime_px4_reboot.request(force=force)
+        event_log.record_command_decision(
+            command_id=PX4_REBOOT_COMMAND_ID,
+            request_id=request_id,
+            accepted=bool(reply.get("accepted")),
+            reason=reply.get("message"),
+            source=EventSource.RUNTIME,
+            client_label="remote-cli",
+            mutating=True,
+            details={"force": force, "refusals": reply.get("refusals") or []},
+        )
+        return reply
+
+    @app.get("/cli/px4/reboot/status")
+    def cli_px4_reboot_status() -> dict:
+        """The running or last flight controller reboot."""
+
+        return {"px4_reboot": runtime_px4_reboot.status()}
 
     @app.post("/cli/commands", response_model=CommandResponse)
     def cli_command(

@@ -153,6 +153,45 @@ def test_apply_fails_when_the_baseline_does_not_survive_the_reboot(tmp_path):
         baseline.apply()
 
 
+def test_apply_reboots_through_the_daemons_reboot_and_verifies(tmp_path):
+    controller = _FlightController({**MATCHING, "UXRCE_DDS_PRT": 8889})
+    calls = []
+
+    def rebooter():
+        calls.append("reboot")
+        controller.parameters = dict(controller.saved)
+        return {"rebooted": True, "status": {"state": "done", "seconds": 11.0}}
+
+    baseline = _baseline(tmp_path, controller, rebooter=rebooter)
+    result = baseline.apply()
+    assert calls == ["reboot"] and controller.reboots == 0
+    assert result["rebooted"] is True and result["matches"] is True
+    assert baseline.applying() is False
+
+
+def test_apply_writes_and_leaves_the_reboot_to_the_operator_when_it_is_refused(tmp_path):
+    controller = _FlightController({**MATCHING, "UXRCE_DDS_PRT": 8889})
+    refusals = [{"code": "III_RUNNING", "reason": "III's flight stack is running", "resolve": "stop III",
+                 "overridable": False}]
+    seen = []
+    baseline = _baseline(tmp_path, controller, rebooter=lambda: seen.append(baseline.applying()) or {
+        "rebooted": False, "refused": True, "reason": refusals[0]["reason"], "refusals": refusals})
+    result = baseline.apply()
+    assert seen == [True]
+    assert controller.writes == [("UXRCE_DDS_PRT", 8888)] and controller.reboots == 0
+    assert result["rebooted"] is False and result["reboot_needed"] is True
+    assert result["reboot_refused"] == "III's flight stack is running"
+    assert result["reboot_refusals"] == refusals
+
+
+def test_apply_fails_when_the_daemons_reboot_fails(tmp_path):
+    controller = _FlightController({**MATCHING, "UXRCE_DDS_PRT": 8889})
+    baseline = _baseline(tmp_path, controller, rebooter=lambda: {
+        "rebooted": False, "refused": False, "reason": "PX4's heartbeat did not return within 120 s"})
+    with pytest.raises(RuntimeError, match="written, but the flight controller reboot failed: PX4's heartbeat"):
+        baseline.apply()
+
+
 class _Daemon:
     def __init__(self):
         self.calls = []
