@@ -1,13 +1,15 @@
 """Flight data from the system daemon, for the operator.
 
 The system daemon owns flight data: flights and their cuts, the recording,
-the PX4 link's telemetry, the PX4 log downloads, the auto stop and the
-retention. The Runtime API reads the daemon's ``flight_data`` status once a
-second (``{"command": "flight_data_status"}``), publishes it as the
-``flight_data`` domain with the flights read from the tree, turns its changes
-into operator events and reads ``px4_log.blocking`` to refuse a mission start,
-a PX4 parameter baseline apply and a flight controller reboot while the log
-PX4 closed at the last cut still downloads.
+the PX4 link's telemetry, PX4's logs (listed at each cut, downloaded when
+``iii flight-data pull`` asks) and the retention. The Runtime API reads the
+daemon's ``flight_data`` status once a second (``{"command":
+"flight_data_status"}``), publishes it as the ``flight_data`` domain with the
+flights read from the tree, turns its changes into operator events, forwards
+``iii flight-data pull``'s download requests (``request_px4_download``) and
+reads ``px4_log.blocking`` to refuse a mission start, a PX4 parameter baseline
+apply and a flight controller reboot while a PX4 log downloads (III's PX4
+arming check refuses arming meanwhile).
 """
 
 from __future__ import annotations
@@ -85,7 +87,7 @@ def px4_log_download_message(px4_log: Any) -> str:
     detail = "PX4 log still downloading"
     if parts:
         detail += ": " + ", ".join(parts)
-    return detail + "; try again once it is staged"
+    return detail + "; try again once it is done ('iii flight-data status')"
 
 
 class FlightDataMonitor:
@@ -99,8 +101,11 @@ class FlightDataMonitor:
         event: EventSink | None = None,
         clock: Callable[[], float] = monotonic,
         stale_seconds: float = STATUS_STALE_SECONDS,
+        download_requester: Callable[[list[str], bool], dict[str, Any]] | None = None,
     ):
         self._reader = status_reader
+        # (flights, all) -> the daemon's reply to flight_data_px4_download.
+        self._requester = download_requester
         self.tree = tree
         # (category, message, severity, details) -> None; the app wires its
         # operator event log here when none is given.
@@ -229,10 +234,27 @@ class FlightDataMonitor:
             recording=status.recording,
             px4_link=status.px4_link,
             px4_log=status.px4_log,
-            auto_stop=status.auto_stop,
             storage=status.storage,
             flights=flights,
         )
+
+    def request_px4_download(self, flights: list[str], *, all_flights: bool = False) -> dict[str, Any]:
+        """Ask the daemon to download these flights' PX4 logs still on PX4 (answered at once)."""
+        requester = self._requester
+        if requester is None:
+            return {"ok": False, "code": "PX4_LOG_DOWNLOAD_REFUSED",
+                    "error": "the system daemon client cannot request PX4 log downloads"}
+        try:
+            reply = requester(list(flights), all_flights)
+        except Exception as exc:
+            return {"ok": False, "code": "PX4_LOG_DOWNLOAD_REFUSED", "error": f"the system daemon did not answer: {exc}"}
+        if not isinstance(reply, dict):
+            return {"ok": False, "error": "the system daemon's reply is not an object"}
+        if reply.get("ok") is False:
+            self._emit("px4_logs", f"PX4 log download refused: {reply.get('error')}", "warning", {})
+        else:
+            self.refresh()
+        return reply
 
     def timeline(self, flight_id: str) -> FlightTimeline | None:
         return self.tree.timeline(flight_id, open_flight_id=self.open_flight_id())
@@ -303,34 +325,24 @@ def _changes(before: FlightDataStatus, after: FlightDataStatus) -> list[tuple[st
 
     old_log, new_log = before.px4_log, after.px4_log
     if new_log.blocking and not old_log.blocking:
-        out.append(("px4_logs", px4_log_download_message(new_log).split(";")[0] + " (boot, start, restart, shutdown and a mission start wait for it)", "warning", {"file": new_log.file, "flight_id": new_log.flight_id}))
-    if _staged_key(new_log.last_staged) and _staged_key(new_log.last_staged) != _staged_key(old_log.last_staged):
-        staged = new_log.last_staged or {}
-        file = staged.get("file") or "PX4 log"
-        flight = staged.get("flight_id")
+        out.append(("px4_logs", "PX4 log download in progress: arming is refused until it ends "
+                    "(boot, start, restart, shutdown and a mission start wait for it)", "warning",
+                    {"file": new_log.file, "flight_id": new_log.flight_id}))
+    if _pulled_key(new_log.last_pulled) and _pulled_key(new_log.last_pulled) != _pulled_key(old_log.last_pulled):
+        pulled = new_log.last_pulled or {}
+        file = pulled.get("file") or "PX4 log"
+        flight = pulled.get("flight_id")
         where = f" into flight {flight}" if flight else ""
-        out.append(("px4_logs", f"PX4 log {file} staged{where}", "info", dict(staged)))
-    elif old_log.blocking and not new_log.blocking and not new_log.last_error:
-        out.append(("px4_logs", "The newest PX4 log is no longer downloading", "info", {"file": old_log.file}))
+        out.append(("px4_logs", f"PX4 log {file} pulled{where}", "info", dict(pulled)))
+    if old_log.blocking and not new_log.blocking:
+        out.append(("px4_logs", "PX4 log download ended: arming is allowed again", "info", {"file": old_log.file}))
+    if new_log.warning and new_log.warning != old_log.warning:
+        out.append(("px4_logs", new_log.warning, "warning", {"at_risk": list(new_log.at_risk)}))
+    if (new_log.missing_count or 0) > (old_log.missing_count or 0):
+        out.append(("px4_logs", f"{new_log.missing_count - (old_log.missing_count or 0)} PX4 log(s) no longer on "
+                    "PX4 before they were pulled (missing)", "warning", {}))
     if new_log.last_error and new_log.last_error != old_log.last_error:
-        out.append(("px4_logs", f"PX4 log download failed: {new_log.last_error}", "warning", {"file": new_log.file}))
-
-    old_stop, new_stop = before.auto_stop.last, after.auto_stop.last
-    if new_stop is not None and (old_stop is None or (old_stop.at, old_stop.result) != (new_stop.at, new_stop.result)):
-        stopped = ", ".join(new_stop.stopped) or "nothing"
-        kept = ", ".join(new_stop.kept) or "nothing"
-        failed = (new_stop.result or "").lower() in {"failed", "error"}
-        message = f"Auto stop after the flight ({new_stop.result or 'done'}): stopped {stopped}; kept {kept}"
-        if new_stop.detail:
-            message += f" ({new_stop.detail})"
-        out.append(
-            (
-                "auto_stop",
-                message,
-                "warning" if failed else "info",
-                {"result": new_stop.result, "stopped": list(new_stop.stopped), "kept": list(new_stop.kept), "at": new_stop.at},
-            )
-        )
+        out.append(("px4_logs", f"PX4 log error: {new_log.last_error}", "warning", {"file": new_log.file}))
 
     old_link, new_link = before.px4_link, after.px4_link
     if old_link.connected is True and new_link.connected is False:
@@ -340,10 +352,10 @@ def _changes(before: FlightDataStatus, after: FlightDataStatus) -> list[tuple[st
     return out
 
 
-def _staged_key(staged: dict[str, Any] | None) -> tuple | None:
-    if not staged:
+def _pulled_key(pulled: dict[str, Any] | None) -> tuple | None:
+    if not pulled:
         return None
-    return (staged.get("file"), staged.get("flight_id"), staged.get("at") or staged.get("staged_at"))
+    return (pulled.get("file"), pulled.get("flight_id"), pulled.get("at"))
 
 
 class FlightDataCommandHandlers:

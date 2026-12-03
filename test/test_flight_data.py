@@ -195,7 +195,7 @@ FLOWN_EVENTS = [
     _event("14:07:40", "custom_operation_ended", operation_id="hover"),
     _event("14:08:00", "landed"),
     _event("14:08:02", "disarmed"),
-    _event("14:08:03", "auto_stop", stopped=["pl_mapper"], kept=["tf"]),
+    _event("14:08:03", "px4_log_listed", file="2026-12-02_14-08-02Z.ulg", size=100),
     _event("14:08:03", "flight_closed", reason="cut"),
 ]
 
@@ -329,7 +329,7 @@ def test_the_flight_data_status_carries_the_daemon_object_and_the_flights(tmp_pa
     assert state["recording"]["active"] is True and state["recording"]["topic_count"] == 31
     assert state["px4_link"]["connected"] is True
     assert state["px4_log"]["blocking"] is False
-    assert state["auto_stop"]["enabled"] is True
+    assert "auto_stop" not in state
     assert state["storage"]["free_bytes"] == 50_000_000_000
     assert [flight["id"] for flight in state["flights"]] == ["2026-12-02_14-02-10Z"]
 

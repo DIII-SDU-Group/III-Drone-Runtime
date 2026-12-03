@@ -298,3 +298,21 @@ def test_cli_flight_data_status_is_the_daemons_object_as_is():
     assert "/cli/flight-data/status" in schema["paths"]
     assert "/flight-data/flights/{flight_id}/timeline" in schema["paths"]
     assert "/rosbag/status" not in schema["paths"] and "/rosbags" not in schema["paths"]
+
+
+def test_cli_flight_data_px4_download_forwards_to_the_daemon():
+    monitor = flight_data_monitor(reader=DaemonFlightData(daemon_flight_data(profile="opti_track")))
+    calls = []
+    monitor._requester = lambda flights, all_flights: calls.append((flights, all_flights)) or {
+        "ok": True, "result": {"request": {"id": "1", "flights": flights, "state": "queued"}}}
+    client = TestClient(
+        create_app(
+            RuntimeApiSettings(runtime_id="test-runtime", runtime_name="Test Runtime", profile="opti_track"),
+            flight_data_monitor=monitor,
+        )
+    )
+    reply = client.post("/cli/flight-data/px4-download", json={"flights": ["2026-12-02_14-02-10Z"]}).json()
+    assert reply["ok"] is True and reply["result"]["request"]["state"] == "queued"
+    assert client.post("/cli/flight-data/px4-download", json={"all": True}).json()["ok"] is True
+    assert calls == [(["2026-12-02_14-02-10Z"], False), ([], True)]
+    assert client.post("/cli/flight-data/px4-download", json={"flights": ["../etc"]}).status_code == 400

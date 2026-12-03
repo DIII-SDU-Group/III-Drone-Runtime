@@ -18,8 +18,8 @@ Useful settings are limited to normal runtime behavior:
   clients.
 - `III_RUNTIME_API_LOG_DIR`
 - `III_FLIGHT_DATA_ROOT`: where the runtime reads flights until the system
-  daemon reports its own root. The auto stop, the PX4 log downloads and the
-  PX4 clock are the daemon's (see the workspace's `docs/flight-data.md`).
+  daemon reports its own root. PX4's logs (listed at each cut, downloaded
+  on `iii flight-data pull`) and the PX4 clock are the daemon's (see the workspace's `docs/flight-data.md`).
 
 The absence of access control does not bypass vehicle safety. Flight command
 handlers still use live vehicle state to reject unsafe actions such as arming

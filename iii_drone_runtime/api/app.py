@@ -20,6 +20,7 @@ CRITICAL_FREE_SPACE_BYTES = 1 << 30
 
 
 from fastapi import (
+    Body,
     Depends,
     FastAPI,
     HTTPException,
@@ -435,6 +436,9 @@ def create_app(
         ),
         tree=FlightTree(
             root=runtime_settings.flight_data_root, profile=runtime_settings.profile
+        ),
+        download_requester=getattr(
+            getattr(runtime_system, "daemon_client", None), "flight_data_px4_download", None
         ),
     )
     if runtime_flight_data.event_sink is None:
@@ -1331,7 +1335,7 @@ def create_app(
             runtime_lifecycle.command_finished()
 
     def runtime_status_extras() -> dict:
-        # The daemon's flight data (open flight, PX4 log download, auto stop)
+        # The daemon's flight data (open flight, PX4 logs, storage)
         # as last read: what `iii system status` shows beside III's state.
         extras: dict = {"iii_state": runtime_lifecycle.state()}
         flight_data = runtime_flight_data.raw()
@@ -2333,11 +2337,40 @@ def create_app(
 
         The CLI refuses ``iii deploy dev``, ``iii deploy missions``, ``iii
         host provision`` and ``iii px4 param-baseline`` while
-        ``px4_log.blocking`` is true. ``{"available": false, "error": ...}``
+        ``px4_log.blocking`` is true, and ``iii flight-data pull`` follows
+        its PX4 log download here. ``{"available": false, "error": ...}``
         when the daemon does not answer.
         """
 
         return runtime_flight_data.cli_status()
+
+    @app.post("/cli/flight-data/px4-download")
+    def cli_flight_data_px4_download(body: dict = Body(default_factory=dict)) -> dict:
+        """Ask the system daemon to download PX4 logs still on PX4 (``iii flight-data pull``).
+
+        Body: ``{"flights": [<flight id>, ...]}`` or ``{"all": true}``. The
+        daemon answers at once (``{"ok": true, "result": {"request": ...}}``)
+        and refuses unless the aircraft is disarmed and landed and III's PX4
+        arming check can hold it on the ground; ``/cli/flight-data/status``
+        (``px4_log.request``) follows the download.
+        """
+
+        flights = body.get("flights") if isinstance(body, dict) else None
+        if flights is not None and not (isinstance(flights, list) and all(isinstance(f, str) and valid_flight_id(f) for f in flights)):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="flights must be a list of flight ids")
+        reply = runtime_flight_data.request_px4_download(
+            list(flights or []), all_flights=bool(body.get("all")) if isinstance(body, dict) else False
+        )
+        event_log.record_command_decision(
+            command_id="flight_data.px4_download",
+            request_id=f"cli-{uuid.uuid4()}",
+            accepted=bool(reply.get("ok")),
+            reason=None if reply.get("ok") else str(reply.get("error")),
+            source=EventSource.RUNTIME,
+            client_label="remote-cli",
+            mutating=True,
+        )
+        return reply
 
     @app.get("/cli/px4/parameter-baseline")
     def cli_px4_parameter_baseline() -> dict:

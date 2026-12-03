@@ -25,7 +25,7 @@ class _Clock:
 
 BLOCKING_MESSAGE = (
     "PX4 log still downloading: 2026-12-02_14-03-01Z.ulg, 40 % of 16.0 MB, about 42 s left; "
-    "try again once it is staged"
+    "try again once it is done ('iii flight-data status')"
 )
 
 
@@ -44,7 +44,7 @@ def test_the_domain_carries_the_daemons_status():
     assert state.recording.active is True and state.recording.bag_dir.endswith("/rosbag")
     assert state.px4_link.landed_state == "on_ground"
     assert state.px4_log.blocking is True and state.px4_log.eta_seconds == 42.0
-    assert state.auto_stop.keep_running == ["configuration_server", "tf"]
+    assert "auto_stop" not in state.model_dump()
     assert state.storage.min_free_bytes == 15_000_000_000
 
 
@@ -88,7 +88,7 @@ def test_a_reply_that_is_not_an_object_is_an_error():
 
 def test_the_blocking_reason_names_the_file_progress_and_time_left():
     assert px4_log_download_message(blocking_px4_log()) == BLOCKING_MESSAGE
-    assert px4_log_download_message({}) == "PX4 log still downloading; try again once it is staged"
+    assert px4_log_download_message({}) == "PX4 log still downloading; try again once it is done ('iii flight-data status')"
     assert format_eta(42) == "42 s" and format_eta(125) == "2 min 05 s" and format_eta(3720) == "1 h 02 min"
     assert format_eta(None) is None and format_eta(-1) is None
 
@@ -224,39 +224,51 @@ def test_px4_log_download_changes_are_px4_logs_events():
     reader.status["px4_log"] = {
         **blocking_px4_log(),
         "blocking": False,
-        "state": "backfill",
-        "last_staged": {"file": "2026-12-02_14-03-01Z.ulg", "flight_id": "2026-12-02_14-02-10Z", "size": 16_000_000},
+        "state": "idle",
+        "last_pulled": {"file": "2026-12-02_14-03-01Z.ulg", "flight_id": "2026-12-02_14-02-10Z",
+                        "size_bytes": 16_000_000, "at": "2026-12-02T14:20:00Z"},
     }
     monitor.refresh()
-    reader.status["px4_log"] = {**reader.status["px4_log"], "last_error": "size mismatch"}
+    reader.status["px4_log"] = {**reader.status["px4_log"], "last_error": "size mismatch", "missing_count": 1,
+                                "warning": "1 PX4 log(s) still on PX4 may be deleted at PX4's next boot"}
     monitor.refresh()
     assert [(category, severity, message) for category, message, severity, _details in events] == [
         (
             "px4_logs",
             "warning",
-            "PX4 log still downloading: 2026-12-02_14-03-01Z.ulg, 40 % of 16.0 MB, about 42 s left "
+            "PX4 log download in progress: arming is refused until it ends "
             "(boot, start, restart, shutdown and a mission start wait for it)",
         ),
-        ("px4_logs", "info", "PX4 log 2026-12-02_14-03-01Z.ulg staged into flight 2026-12-02_14-02-10Z"),
-        ("px4_logs", "warning", "PX4 log download failed: size mismatch"),
+        ("px4_logs", "info", "PX4 log 2026-12-02_14-03-01Z.ulg pulled into flight 2026-12-02_14-02-10Z"),
+        ("px4_logs", "info", "PX4 log download ended: arming is allowed again"),
+        ("px4_logs", "warning", "1 PX4 log(s) still on PX4 may be deleted at PX4's next boot"),
+        ("px4_logs", "warning", "1 PX4 log(s) no longer on PX4 before they were pulled (missing)"),
+        ("px4_logs", "warning", "PX4 log error: size mismatch"),
     ]
 
 
-def test_the_daemons_auto_stop_recording_and_link_changes_are_events():
+def test_a_download_request_goes_to_the_daemon():
+    calls = []
+    monitor = flight_data_monitor(daemon_flight_data())
+    monitor._requester = lambda flights, all_flights: calls.append((flights, all_flights)) or {
+        "ok": True, "result": {"request": {"id": "1", "flights": flights, "state": "queued"}}}
+    assert monitor.request_px4_download(["2026-12-02_14-02-10Z"])["ok"] is True
+    assert calls == [(["2026-12-02_14-02-10Z"], False)]
+    monitor._requester = lambda flights, all_flights: {"ok": False, "code": "PX4_LOG_DOWNLOAD_REFUSED",
+                                                        "error": "the aircraft is armed"}
+    assert monitor.request_px4_download([], all_flights=True)["error"] == "the aircraft is armed"
+    monitor._requester = None
+    assert monitor.request_px4_download([])["ok"] is False
+
+
+def test_the_daemons_recording_and_link_changes_are_events():
     monitor, reader, events = _watch()
-    reader.status["auto_stop"] = {
-        **reader.status["auto_stop"],
-        "last": {"at": "2026-12-02T14:12:40Z", "stopped": ["pl_mapper", "mission_executor"], "kept": ["tf"], "result": "stopped", "detail": None},
-    }
     reader.status["recording"] = {**reader.status["recording"], "error": "ros2 bag record exited"}
     reader.status["px4_link"] = {**reader.status["px4_link"], "connected": False, "error": "no heartbeat"}
     monitor.refresh()
     monitor.refresh()  # nothing new
     by_category = {category: (message, severity, details) for category, message, severity, details in events}
-    assert len(events) == 3
-    message, severity, details = by_category["auto_stop"]
-    assert message == "Auto stop after the flight (stopped): stopped pl_mapper, mission_executor; kept tf"
-    assert severity == "info" and details["kept"] == ["tf"]
+    assert len(events) == 2
     assert by_category["recording"][:2] == ("Recording error: ros2 bag record exited", "warning")
     assert by_category["px4_link"][:2] == ("The daemon lost the PX4 link: no heartbeat", "warning")
 
@@ -282,17 +294,14 @@ def test_the_lifecycle_tick_publishes_the_flight_data_domain_and_its_events():
     )
     client = TestClient(app)
     app.state.observe_iii_lifecycle()
-    reader.status["auto_stop"] = {
-        **reader.status["auto_stop"],
-        "last": {"at": "2026-12-02T14:12:40Z", "stopped": ["pl_mapper"], "kept": ["tf"], "result": "stopped"},
-    }
+    reader.status["px4_log"] = {**reader.status["px4_log"], "missing_count": 2}
     app.state.observe_iii_lifecycle()
 
     events = client.get("/events/recent").json()
-    assert any(event["category"] == "auto_stop" and "stopped pl_mapper" in event["message"] for event in events)
+    assert any(event["category"] == "px4_logs" and "missing" in event["message"] for event in events)
     with client.websocket_connect("/ws") as websocket:
         snapshot = websocket.receive_json()["payload"]
-    assert snapshot["flight_data"]["auto_stop"]["last"]["kept"] == ["tf"]
+    assert snapshot["flight_data"]["px4_log"]["missing_count"] == 2
+    assert "auto_stop" not in snapshot["flight_data"]
     assert "rosbag" not in snapshot
-    # The system domain no longer carries an auto stop of the runtime's own.
     assert "auto_stop" not in client.get("/system/health").json()

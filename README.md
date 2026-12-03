@@ -142,9 +142,10 @@ Flight data is owned by the system daemon (`iii-system-daemon`, Supervision);
 the workspace's `docs/flight-data.md` is the design. A flight runs from III
 boot, or the previous cut, to the next cut; the daemon decides the cuts from
 PX4's telemetry, records one bag per flight, keeps the III logs in the flight,
-downloads PX4's logs into it, stops III after a flight on `real` and
-`opti_track` (auto stop), keeps PX4's clock on UTC and applies the retention.
-The Runtime API only reads:
+lists PX4's logs at each cut and downloads them into the flight when `iii
+flight-data pull` asks (forwarded by `POST /cli/flight-data/px4-download`),
+keeps PX4's clock on UTC and applies the retention. III keeps running after a
+flight. Otherwise the Runtime API only reads:
 
 ```
 /home/iii/ws/flight-data/<profile>/<UTC date>/<flight id>/

@@ -25,7 +25,7 @@ def classify_iii(
 
     running: every managed node active and every service ready. stopped: not
     booted, or no node meant to be active and no service process alive (what
-    ``iii system stop`` and the daemon's auto stop leave). transition:
+    ``iii system stop`` leaves). transition:
     anything between (starting, stopping, recovering a node). unknown: the
     daemon cannot be read while its unit runs.
     """

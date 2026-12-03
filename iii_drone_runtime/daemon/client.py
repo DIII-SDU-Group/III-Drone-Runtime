@@ -217,12 +217,23 @@ class DaemonClient:
 
     def flight_data_status(self) -> dict:
         """The daemon's flight data status: open flight, recording, PX4 link,
-        PX4 log download, auto stop and storage (also ``flight_data`` in its
-        status reply)."""
+        PX4 logs and storage (also ``flight_data`` in its status reply)."""
         result = self._request({"command": "flight_data_status"}, timeout_sec=2.0)
         if isinstance(result, dict) and isinstance(result.get("flight_data"), dict):
             return result["flight_data"]
         return result
+
+    def flight_data_px4_download(self, flights: list[str], all_flights: bool = False) -> dict:
+        """Ask the daemon to download these flights' PX4 logs still on PX4.
+
+        Answered at once with the daemon's reply as-is: ``{"ok": true,
+        "result": {"request": {...}}}`` or ``{"ok": false, "code", "error"}``.
+        """
+        request = {"command": "flight_data_px4_download", "flights": list(flights), "all": bool(all_flights)}
+        try:
+            return {"ok": True, "result": self._request(request, timeout_sec=5.0)}
+        except DaemonCommandRefused as exc:
+            return {"ok": False, "code": exc.code, "error": str(exc)}
 
     def list_nodes(self) -> list[str]:
         return self._request({"command": "list_nodes"})["managed_nodes"]

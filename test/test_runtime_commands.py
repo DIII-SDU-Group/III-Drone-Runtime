@@ -572,8 +572,8 @@ def test_runtime_status_carries_the_iii_state_and_the_daemons_flight_data():
     daemon_result = status["result"]["daemon"]
     assert daemon_result["booted"] is True
     assert daemon_result["iii_state"] in {"running", "unknown"}
-    # The auto stop is the daemon's: `iii system status` shows it from here.
-    assert daemon_result["flight_data"]["auto_stop"]["enabled"] is True
+    # The daemon's flight data: `iii system status` shows it from here.
+    assert daemon_result["flight_data"]["px4_log"]["state"] == "idle"
     assert "auto_stop" not in daemon_result
 
 

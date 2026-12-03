@@ -80,9 +80,9 @@ def test_stop_sends_a_reason_only_when_given(tmp_path, monkeypatch):
         plain = client.stop(cleanup=True, select_nodes=[], include_dependencies=False)["echo"]
         assert "reason" not in plain
         reasoned = client.stop(
-            cleanup=True, select_nodes=[], include_dependencies=False, reason="auto stop: disarmed"
+            cleanup=True, select_nodes=[], include_dependencies=False, reason="operator stop"
         )["echo"]
-        assert reasoned["reason"] == "auto stop: disarmed"
+        assert reasoned["reason"] == "operator stop"
         assert reasoned["command"] == "stop"
     finally:
         server.shutdown()
