@@ -80,6 +80,7 @@ OVERVIEW_CAPTURE = "overview capture"
 OVERVIEW_COMMANDS = frozenset(
     {
         CommandId.POWERLINE_OVERVIEW_UPDATE.value,
+        CommandId.POWERLINE_OVERVIEW_CLEAR.value,
         CommandId.PYLON_CAPTURE_CURRENT.value,
         CommandId.PYLON_OVERVIEW_CLEAR.value,
     }

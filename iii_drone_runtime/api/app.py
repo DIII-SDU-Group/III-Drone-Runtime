@@ -980,7 +980,7 @@ def create_app(
                 label="Stored powerline overview",
                 passed=powerline.stored_overview_valid,
                 source="powerline overview provider",
-                detail=powerline.degraded_reason,
+                detail=powerline.stored_overview_degraded_reason or powerline.degraded_reason,
             ),
             InspectionPreflightItem(
                 key="pylons",
@@ -1622,6 +1622,7 @@ def create_app(
                 node_provider=lambda: runtime_ros_executor.node
             ),
             event_log=event_log,
+            flight_id_provider=runtime_flight_data.open_flight_id,
         )
         register_flight_data_command_handlers(
             dispatcher,
@@ -2826,6 +2827,32 @@ def create_app(
                 f"[{row['source_id']}] {row['line']}" for row in rows
             )
         return {"source_id": source_id, "content": content}
+
+    @app.get("/cli/overviews")
+    def cli_overviews() -> dict:
+        """The stored powerline and pylon overviews as the onboard providers
+        report them (``iii overview status``): validity, capture records,
+        the PX4 origin they are projected into, and why they are unusable."""
+
+        state = runtime_perception_status.powerline_state()
+        return {
+            "powerline": {
+                "valid": state.stored_overview_valid,
+                "stored_but_not_placeable": state.stored_overview_gnss_only,
+                "source": state.stored_overview_source,
+                "profile": state.stored_overview_profile,
+                "capture": (
+                    state.stored_overview_capture.model_dump(mode="json")
+                    if state.stored_overview_capture
+                    else None
+                ),
+                "world_origin": state.stored_overview_world_origin.model_dump(mode="json"),
+                "degraded_reason": state.stored_overview_degraded_reason,
+            },
+            "pylons": state.pylon_overview.model_dump(mode="json"),
+            "capture_max_age_s": state.overview_capture_max_age_s,
+            "mission_overview_rejections": runtime_perception_status.mission_overview_rejections(),
+        }
 
     @app.get("/cli/logs/sources")
     def cli_logs_sources() -> dict:

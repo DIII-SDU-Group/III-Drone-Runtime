@@ -57,8 +57,11 @@ class _FakePLMapperService:
 
 
 class _FakeOverviewService:
-    def update(self, *, timeout_s):
-        return {"success": True, "timeout_s": timeout_s}
+    def update(self, *, timeout_s, flight_id=""):
+        return {"success": True, "timeout_s": timeout_s, "flight_id": flight_id}
+
+    def clear(self):
+        return {"success": True}
 
 
 class _FakeConfigurationServer:

@@ -86,6 +86,7 @@ RESTRICTED = [
     (CommandId.PERCEPTION_PL_MAPPER_FREEZE.value, {}, "powerline perception"),
     (CommandId.PERCEPTION_PL_MAPPER_PAUSE.value, {}, "powerline perception"),
     (CommandId.POWERLINE_OVERVIEW_UPDATE.value, {"timeout_s": 5}, "overview capture"),
+    (CommandId.POWERLINE_OVERVIEW_CLEAR.value, {}, "overview capture"),
     (CommandId.PYLON_CAPTURE_CURRENT.value, {"pylon_id": 1}, "overview capture"),
     (CommandId.PYLON_OVERVIEW_CLEAR.value, {}, "overview capture"),
     (CommandId.MISSION_RECHARGE_NOW.value, {"value": True}, "cable intent mission.recharge_now"),
