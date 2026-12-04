@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Protocol
 
 from iii_drone_contracts import (
@@ -29,6 +29,9 @@ from ..ros_services import (
 
 
 GRIPPER_COMMAND_SERVICE = "/payload/charger_gripper/gripper_command"
+# The board publishes its status about once a second; silent this long, the
+# last values are stale rather than shown as fresh forever.
+PAYLOAD_STATUS_STALE_AFTER_SECONDS = 3.0
 
 
 def _utc_now() -> datetime:
@@ -118,7 +121,14 @@ class PayloadPermissionGate:
 
 
 class PayloadStatusCache:
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        stale_after_seconds: float = PAYLOAD_STATUS_STALE_AFTER_SECONDS,
+        clock: Callable[[], datetime] = _utc_now,
+    ):
+        self._stale_after = timedelta(seconds=stale_after_seconds)
+        self._clock = clock
         self._battery_voltage: float | None = None
         self._charging_power: float | None = None
         self._charger_operating_mode: int | None = None
@@ -143,23 +153,23 @@ class PayloadStatusCache:
 
     def handle_battery_voltage(self, message: Any) -> None:
         self._battery_voltage = float(getattr(message, "data"))
-        self._last_update_at = _utc_now()
+        self._last_update_at = self._clock()
 
     def handle_charging_power(self, message: Any) -> None:
         self._charging_power = float(getattr(message, "data"))
-        self._last_update_at = _utc_now()
+        self._last_update_at = self._clock()
 
     def handle_charger_operating_mode(self, message: Any) -> None:
         self._charger_operating_mode = int(getattr(message, "operating_mode"))
-        self._last_update_at = _utc_now()
+        self._last_update_at = self._clock()
 
     def handle_charger_status(self, message: Any) -> None:
         self._charger_status = int(getattr(message, "charger_status"))
-        self._last_update_at = _utc_now()
+        self._last_update_at = self._clock()
 
     def handle_gripper_status(self, message: Any) -> None:
         self._gripper_status = int(getattr(message, "gripper_status"))
-        self._last_update_at = _utc_now()
+        self._last_update_at = self._clock()
 
     def state(self, *, permission: PayloadPermission | None = None) -> PayloadDomainState:
         latest = {
@@ -176,18 +186,27 @@ class PayloadStatusCache:
                 "gripper_command_rejections": permission.reasons if permission else [],
             },
         }
+        freshness, degraded_reason = self._freshness()
         return PayloadDomainState(
             source_label="payload_status",
             source_timestamp=self._last_update_at,
-            freshness=Freshness.FRESH if self._last_update_at else Freshness.UNKNOWN,
+            freshness=freshness,
             source_availability=SourceAvailability.AVAILABLE if self._last_update_at else SourceAvailability.UNAVAILABLE,
-            degraded_reason=None if self._last_update_at else "payload status topics have not been received",
+            degraded_reason=degraded_reason,
             latest=latest,
             gripper_status=latest["gripper_status_label"],
             charger_status=latest["charger_status_label"],
             battery_voltage=self._battery_voltage,
             charging_power=self._charging_power,
         )
+
+    def _freshness(self) -> tuple[Freshness, str | None]:
+        if self._last_update_at is None:
+            return Freshness.UNKNOWN, "payload status topics have not been received"
+        silent = (self._clock() - self._last_update_at).total_seconds()
+        if silent > self._stale_after.total_seconds():
+            return Freshness.STALE, f"payload status topics silent for {silent:.0f} s"
+        return Freshness.FRESH, None
 
     def _gripper_status_label(self, value: int | None) -> str:
         if value == 0:

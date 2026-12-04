@@ -15,6 +15,9 @@ import uuid
 
 AIRCRAFT_PROFILES = {"real", "opti_track", "hil"}
 LIFECYCLE_LOGGER = logging.getLogger("iii_drone_runtime.lifecycle")
+LIVE_STATE_LOGGER = logging.getLogger("iii_drone_runtime.live_state")
+# The configuration domain is published when it changes, checked this often.
+CONFIGURATION_REFRESH_SECONDS = 2.0
 # The preflight's recording storage item needs this much free space.
 CRITICAL_FREE_SPACE_BYTES = 1 << 30
 
@@ -42,6 +45,7 @@ from iii_drone_contracts import (
     CommandResultMessage,
     CommandId,
     ConfigurationApplyRequest,
+    ConfigurationDomainState,
     ControlDomainState,
     DomainName,
     EventSource,
@@ -1249,6 +1253,7 @@ def create_app(
     loop_holder: dict[str, asyncio.AbstractEventLoop | None] = {"loop": None}
     state_refresh_task: dict[str, asyncio.Task | None] = {"task": None}
     lifecycle_task: dict[str, asyncio.Task | None] = {"task": None}
+    configuration_task: dict[str, asyncio.Task | None] = {"task": None}
 
     def operation_readiness() -> OperationReadinessContext:
         state = operation_domain_state()
@@ -1364,6 +1369,7 @@ def create_app(
         )
         configuration_state = runtime_configuration.state()
         runtime_state_bus.snapshot.configuration = configuration_state
+        published_configuration["key"] = configuration_change_key(configuration_state)
         loop = loop_holder.get("loop")
         if loop is not None and loop.is_running():
             _schedule_on_runtime_loop(runtime_state_bus.send_event(event))
@@ -1384,6 +1390,7 @@ def create_app(
     def publish_configuration_state_patch() -> None:
         configuration_state = runtime_configuration.state()
         runtime_state_bus.snapshot.configuration = configuration_state
+        published_configuration["key"] = configuration_change_key(configuration_state)
         loop = loop_holder.get("loop")
         if loop is not None and loop.is_running():
             _schedule_on_runtime_loop(
@@ -1448,12 +1455,10 @@ def create_app(
     def publish_system_state(*, force: bool = False) -> None:
         state = effective_system_state()
         runtime_state_bus.snapshot.system = state
-        key = (
-            state.booted,
-            state.active,
-            state.iii_state,
-            state.log_session_id,
-        )
+        # Every field but the read times. Keyed on booted/active/III state/log
+        # session only, a change of daemon state, degraded reason, supervision
+        # health or capabilities never reached the GUI.
+        key = state.model_dump_json(exclude={"runtime_timestamp", "source_timestamp"})
         if not force and key == published_system["key"]:
             return
         published_system["key"] = key
@@ -1645,6 +1650,14 @@ def create_app(
         lifecycle_task["task"] = asyncio.create_task(
             run_blocking_refresh_periodically(observe_iii_lifecycle, interval_seconds=1.0)
         )
+        # Its own task: an absent configuration server costs a service
+        # discovery timeout, which must not delay the vehicle state.
+        configuration_task["task"] = asyncio.create_task(
+            run_blocking_refresh_periodically(
+                publish_configuration_state,
+                interval_seconds=CONFIGURATION_REFRESH_SECONDS,
+            )
+        )
         if runtime_mdns_advertiser is not None:
             await asyncio.to_thread(runtime_mdns_advertiser.start)
 
@@ -1657,7 +1670,7 @@ def create_app(
             try:
                 await runtime_px4_adapter.stop()
             finally:
-                for holder in (state_refresh_task, lifecycle_task):
+                for holder in (state_refresh_task, lifecycle_task, configuration_task):
                     task = holder.get("task")
                     if task is not None:
                         task.cancel()
@@ -1901,36 +1914,116 @@ def create_app(
             )
         )
 
+    live_state_failures: dict[str, str] = {}
+
+    def live_domain_state(name: str, build):
+        """One live domain's state this tick, or None when building it fails.
+
+        A failing domain skips only itself: the domains after it in the
+        refresh still reach the GUI. A repeated failure is logged once, and
+        its recovery once.
+        """
+        try:
+            state = build()
+        except Exception as exc:  # the next tick tries again
+            failure = f"{type(exc).__name__}: {exc}"
+            if live_state_failures.get(name) != failure:
+                LIVE_STATE_LOGGER.warning(
+                    "Live %s state failed: %s", name, failure, exc_info=exc
+                )
+            live_state_failures[name] = failure
+            return None
+        if live_state_failures.pop(name, None) is not None:
+            LIVE_STATE_LOGGER.info("Live %s state recovered", name)
+        return state
+
+    def payload_domain_state() -> PayloadDomainState:
+        return runtime_payload_status.state(
+            permission=runtime_payload_permission.gripper_permission()
+        )
+
     @sharing_one_mission_state
     def publish_vehicle_control_refresh() -> None:
-        publish_vehicle_control_command_refresh()
-        mission_state = effective_mission_state()
-        operation_state = operation_domain_state()
-        perception_state = runtime_perception_status.perception_state(
-            permission=runtime_perception_permission.mutating_permission("perception")
+        """Every live domain's state, twice a second, to the GUI."""
+        live_domain_state("vehicle/control", publish_vehicle_control_command_refresh)
+        builders = (
+            (DomainName.MISSION, effective_mission_state),
+            (DomainName.OPERATION, operation_domain_state),
+            (
+                DomainName.PERCEPTION,
+                lambda: runtime_perception_status.perception_state(
+                    permission=runtime_perception_permission.mutating_permission(
+                        "perception"
+                    )
+                ),
+            ),
+            (
+                DomainName.POWERLINE,
+                lambda: runtime_perception_status.powerline_state(
+                    permission=runtime_perception_permission.mutating_permission(
+                        "perception"
+                    )
+                ),
+            ),
+            (
+                DomainName.MAP,
+                lambda: map_domain_state(runtime_map.state(force=True)),
+            ),
+            # The gripper and charger had no live patch: the GUI showed the
+            # connect-time snapshot (gripper open, 0 W) while the board
+            # reported closed and charging, until a page reload (2026-12-04).
+            (DomainName.PAYLOAD, payload_domain_state),
         )
-        powerline_state = runtime_perception_status.powerline_state(
-            permission=runtime_perception_permission.mutating_permission("perception")
-        )
-        map_state = runtime_map.state(force=True)
-        runtime_state_bus.snapshot.mission = mission_state
-        runtime_state_bus.snapshot.operation = operation_state
-        runtime_state_bus.snapshot.perception = perception_state
-        runtime_state_bus.snapshot.powerline = powerline_state
-        runtime_state_bus.snapshot.map = map_domain_state(map_state)
+        patches: list[OperatorStatePatch] = []
+        for domain, build in builders:
+            state = live_domain_state(domain.value, build)
+            if state is None:
+                continue
+            setattr(runtime_state_bus.snapshot, domain.value, state)
+            patches.append(OperatorStatePatch(domain=domain, state=state))
         loop = loop_holder.get("loop")
         if loop is None or not loop.is_running():
             return
-        for patch in (
-            OperatorStatePatch(domain=DomainName.MISSION, state=mission_state),
-            OperatorStatePatch(domain=DomainName.OPERATION, state=operation_state),
-            OperatorStatePatch(domain=DomainName.PERCEPTION, state=perception_state),
-            OperatorStatePatch(domain=DomainName.POWERLINE, state=powerline_state),
-            OperatorStatePatch(
-                domain=DomainName.MAP, state=map_domain_state(map_state)
-            ),
-        ):
+        for patch in patches:
             _schedule_on_runtime_loop(runtime_state_bus.send_patch(patch))
+
+    published_configuration: dict[str, object] = {"key": None}
+
+    def configuration_change_key(state: ConfigurationDomainState) -> str:
+        # Not the manifest's reload time: it changes every 15 s on its own.
+        return state.model_dump_json(
+            exclude={
+                "runtime_timestamp": True,
+                "source_timestamp": True,
+                "latest": {"manifest": {"generated_at"}},
+            }
+        )
+
+    @sharing_one_mission_state
+    def publish_configuration_state(*, force: bool = False) -> None:
+        """The configuration domain to the GUI when it changed.
+
+        A write through this API publishes at once. This also delivers what
+        changes without one: the configuration server coming up or going
+        away with III, and the write permissions following the mission,
+        operation and vehicle state. Without it the GUI kept the connect-time
+        state until a page reload. Only a change is sent (~170 kB).
+        """
+        state = runtime_configuration.state()
+        runtime_state_bus.snapshot.configuration = state
+        key = configuration_change_key(state)
+        if not force and key == published_configuration["key"]:
+            return
+        published_configuration["key"] = key
+        _schedule_on_runtime_loop(
+            runtime_state_bus.send_patch(
+                OperatorStatePatch(
+                    domain=DomainName.CONFIGURATION,
+                    state=state,
+                    patch_id=f"configuration-state-{uuid.uuid4()}",
+                )
+            )
+        )
 
     def _schedule_on_runtime_loop(awaitable) -> None:
         loop = loop_holder.get("loop")

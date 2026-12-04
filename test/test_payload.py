@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -7,7 +8,7 @@ from iii_drone_contracts import CommandId
 from iii_drone_runtime.api.app import RuntimeApiSettings, create_app
 from iii_drone_runtime.api.mission_status import MissionStatusCache
 from iii_drone_runtime.api.operation_status import CustomOperationStatusCache
-from iii_drone_runtime.api.payload import PayloadStatusCache, RosGripperServiceAdapter
+from iii_drone_runtime.api.payload import PAYLOAD_STATUS_STALE_AFTER_SECONDS, PayloadStatusCache, RosGripperServiceAdapter
 from iii_drone_runtime.api import payload as payload_module
 
 
@@ -253,3 +254,23 @@ def test_gripper_commands_reject_during_active_custom_operation_with_explicit_re
     assert response.json()["accepted"] is False
     assert "custom operation action is active" in response.json()["rejection"]["message"]
     assert service.commands == []
+
+
+def test_payload_status_turns_stale_when_the_board_goes_silent():
+    now = [datetime(2026, 12, 4, 9, 40, tzinfo=timezone.utc)]
+    cache = PayloadStatusCache(clock=lambda: now[0])
+    assert cache.state().freshness == "unknown"
+
+    cache.handle_gripper_status(SimpleNamespace(gripper_status=1))
+    assert cache.state().freshness == "fresh"
+    assert cache.state().degraded_reason is None
+
+    now[0] += timedelta(seconds=PAYLOAD_STATUS_STALE_AFTER_SECONDS + 1)
+    silent = cache.state()
+    assert silent.freshness == "stale"
+    assert silent.source_availability == "available"
+    assert silent.gripper_status == "closed"  # the last value stays visible
+    assert "silent for 4 s" in silent.degraded_reason
+
+    cache.handle_charging_power(SimpleNamespace(data=20.0))
+    assert cache.state().freshness == "fresh"
