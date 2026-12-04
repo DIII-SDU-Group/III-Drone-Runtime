@@ -474,3 +474,15 @@ def test_field_and_simulation_profiles_start_missions_airborne_only(profile):
     assert response["message"].startswith(GROUND_START_REJECTION)
     assert modes.requests == []
     assert catalog.reads == 0
+
+
+def test_recording_stopped_at_the_storage_hard_floor_fails_the_storage_preflight():
+    warning = "Recording stopped: 1.50 GB free on the flight data disk, below the hard floor of 2.0 GB"
+    status = daemon_flight_data(storage={"free_bytes": 1_500_000_000, "hard_floor_bytes": 2_000_000_000,
+                                         "recording_blocked": True, "warning_kind": "floor", "warning": warning})
+    mission = _client(flight_data=flight_data_monitor(status)).get("/mission/status").json()
+
+    storage = next(item for item in mission["preflight"]["items"] if item["key"] == "storage")
+    assert storage["passed"] is False
+    assert storage["detail"] == f"1500000000 bytes free: {warning}"
+    assert mission["preflight"]["ready"] is False

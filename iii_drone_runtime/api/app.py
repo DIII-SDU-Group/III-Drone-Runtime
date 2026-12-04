@@ -878,7 +878,11 @@ def create_app(
             perception_expected=runtime_capabilities.perception_available,
         )
         free_bytes = flight_data.storage.free_bytes if flight_data is not None else None
-        storage_ready = free_bytes is not None and free_bytes >= CRITICAL_FREE_SPACE_BYTES
+        storage_ready = (
+            free_bytes is not None
+            and free_bytes >= CRITICAL_FREE_SPACE_BYTES
+            and not flight_data.storage.recording_blocked
+        )
         clock = runtime_clock.state()
         items = [
             InspectionPreflightItem(
@@ -1174,7 +1178,9 @@ def create_app(
         if flight_data is None:
             return f"free space unavailable: {runtime_flight_data.error() or 'no flight data status'}"
         free = flight_data.storage.free_bytes
-        return f"{free} bytes free" if free is not None else "free space unavailable"
+        detail = f"{free} bytes free" if free is not None else "free space unavailable"
+        warning = flight_data.storage.warning
+        return f"{detail}: {warning}" if warning else detail
 
     def recording_healthy(flight_data: FlightDataStatus | None) -> bool:
         return (
