@@ -174,7 +174,7 @@ def test_ros_gripper_adapter_resolves_runtime_node_lazily_and_rebuilds_client(mo
     ]
 
 
-def test_gripper_commands_call_typed_service_path_and_update_status():
+def test_gripper_commands_call_typed_service_path_and_keep_the_reported_status():
     service = _FakeGripperService()
     client = _client(gripper_service=service)
     headers = _headers(client)
@@ -190,7 +190,36 @@ def test_gripper_commands_call_typed_service_path_and_update_status():
     assert close_response.json()["accepted"] is True
     assert service.commands == ["close"]
     assert close_response.json()["result"]["gripper"]["service_name"] == "/payload/charger_gripper/gripper_command"
-    assert status.json()["gripper_status"] == "closed"
+    # A successful Close only arms the gripper: the status stays what the board
+    # last reported until the board reports otherwise.
+    assert close_response.json()["result"]["payload"]["gripper_status"] == "open"
+    assert status.json()["gripper_status"] == "open"
+
+
+def test_gripper_open_and_close_are_sent_regardless_of_the_reported_status():
+    service = _FakeGripperService()
+    client = _client(gripper_service=service)
+    headers = _headers(client)
+
+    responses = [
+        client.post(
+            "/commands/actions/start",
+            headers=headers,
+            json={"request_id": f"gripper-{index}", "command_id": command_id},
+        ).json()
+        for index, command_id in enumerate(
+            [
+                CommandId.PAYLOAD_GRIPPER_OPEN.value,
+                CommandId.PAYLOAD_GRIPPER_CLOSE.value,
+                CommandId.PAYLOAD_GRIPPER_CLOSE.value,
+                CommandId.PAYLOAD_GRIPPER_OPEN.value,
+            ]
+        )
+    ]
+
+    assert [response["accepted"] for response in responses] == [True, True, True, True]
+    assert service.commands == ["open", "close", "close", "open"]
+    assert client.get("/payload/status", headers=headers).json()["gripper_status"] == "open"
 
 
 def test_gripper_commands_reject_in_mission_mode_with_explicit_reason():

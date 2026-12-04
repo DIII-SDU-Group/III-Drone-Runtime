@@ -189,11 +189,6 @@ class PayloadStatusCache:
             charging_power=self._charging_power,
         )
 
-    def apply_gripper_command_result(self, command: str, result: dict[str, Any]) -> None:
-        if result.get("success") is True:
-            self._gripper_status = 0 if command == "open" else 1
-            self._last_update_at = _utc_now()
-
     def _gripper_status_label(self, value: int | None) -> str:
         if value == 0:
             return "open"
@@ -257,7 +252,9 @@ class PayloadCommandHandlers:
             result = self.gripper_service.command(command)
         except Exception as exc:
             return self._reject(request, str(exc), ErrorCode.HANDLER_UNAVAILABLE)
-        self.status_cache.apply_gripper_command_result(command, result)
+        # The gripper status is only ever what the board reports. A successful
+        # Close only arms the magnetic gripper (it latches when a conducting
+        # cable enters), so the command result says nothing about the state.
         return ActionStartResponse(
             request_id=request.request_id,
             command_id=request.command_id,
