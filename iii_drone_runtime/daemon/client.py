@@ -10,6 +10,27 @@ import subprocess
 import time
 
 
+class DaemonCommandRefused(RuntimeError):
+    """The daemon refused a command with a code, e.g. while the newest PX4 log
+    downloads (``PX4_LOG_DOWNLOAD_IN_PROGRESS``, with ``px4_log``)."""
+
+    def __init__(self, message: str, *, code: str, response: dict):
+        super().__init__(message)
+        self.code = code
+        self.response = response
+
+    @property
+    def px4_log(self) -> dict | None:
+        value = self.response.get("px4_log")
+        return value if isinstance(value, dict) else None
+
+    def details(self) -> dict:
+        details = {"daemon_code": self.code}
+        if self.px4_log is not None:
+            details["px4_log"] = self.px4_log
+        return details
+
+
 class DaemonClient:
     """Client for the local daemon Unix-socket protocol.
 
@@ -90,7 +111,11 @@ class DaemonClient:
             raise RuntimeError("No response from system daemon.")
         response = json.loads(data.decode("utf-8"))
         if not response.get("ok"):
-            raise RuntimeError(response.get("error", "Unknown daemon error"))
+            message = response.get("error", "Unknown daemon error")
+            code = response.get("code")
+            if code:
+                raise DaemonCommandRefused(str(message), code=str(code), response=response)
+            raise RuntimeError(message)
         return response["result"]
 
     def ping(self) -> bool:
@@ -144,15 +169,25 @@ class DaemonClient:
             }
         )
 
-    def stop(self, *, cleanup: bool, select_nodes: list[str], include_dependencies: bool) -> dict:
-        return self._request(
-            {
-                "command": "stop",
-                "cleanup": cleanup,
-                "select_nodes": select_nodes,
-                "include_dependencies": include_dependencies,
-            }
-        )
+    def stop(
+        self,
+        *,
+        cleanup: bool,
+        select_nodes: list[str],
+        include_dependencies: bool,
+        reason: str | None = None,
+    ) -> dict:
+        request = {
+            "command": "stop",
+            "cleanup": cleanup,
+            "select_nodes": select_nodes,
+            "include_dependencies": include_dependencies,
+        }
+        # Why the system stopped, for the daemon's own log; an older daemon
+        # ignores the key.
+        if reason:
+            request["reason"] = reason
+        return self._request(request)
 
     def restart(self, *, cold: bool, select_nodes: list[str], include_dependencies: bool) -> dict:
         return self._request(
@@ -179,6 +214,46 @@ class DaemonClient:
     def runtime_status(self) -> dict:
         """Read the daemon's constant-time command-gating snapshot."""
         return self._request({"command": "runtime_status"}, timeout_sec=2.0)
+
+    def flight_data_status(self) -> dict:
+        """The daemon's flight data status: open flight, recording, PX4 link,
+        PX4 logs and storage (also ``flight_data`` in its status reply)."""
+        result = self._request({"command": "flight_data_status"}, timeout_sec=2.0)
+        if isinstance(result, dict) and isinstance(result.get("flight_data"), dict):
+            return result["flight_data"]
+        return result
+
+    def flight_data_px4_download(self, flights: list[str], all_flights: bool = False) -> dict:
+        """Ask the daemon to download these flights' PX4 logs still on PX4.
+
+        Answered at once with the daemon's reply as-is: ``{"ok": true,
+        "result": {"request": {...}}}`` or ``{"ok": false, "code", "error"}``.
+        """
+        request = {"command": "flight_data_px4_download", "flights": list(flights), "all": bool(all_flights)}
+        try:
+            return {"ok": True, "result": self._request(request, timeout_sec=5.0)}
+        except DaemonCommandRefused as exc:
+            return {"ok": False, "code": exc.code, "error": str(exc)}
+
+    def px4_reboot(self, *, force: bool = False, check: bool = False) -> dict:
+        """Ask the daemon to reboot the flight controller (``check``: only its refusals).
+
+        Answered at once with the daemon's reply as-is: ``{"ok": true,
+        "result": {"allowed", "refusals", "px4_reboot", ...}}`` or ``{"ok":
+        false, "code", "error", "refusals", ...}``.
+        """
+        request = {"command": "px4_reboot", "force": bool(force), "check": bool(check)}
+        try:
+            return {"ok": True, "result": self._request(request, timeout_sec=5.0)}
+        except DaemonCommandRefused as exc:
+            return {**exc.response, "ok": False, "code": exc.code, "error": str(exc)}
+
+    def px4_reboot_status(self) -> dict:
+        """The running or last flight controller reboot."""
+        result = self._request({"command": "px4_reboot_status"}, timeout_sec=2.0)
+        if isinstance(result, dict) and isinstance(result.get("px4_reboot"), dict):
+            return result["px4_reboot"]
+        return result
 
     def list_nodes(self) -> list[str]:
         return self._request({"command": "list_nodes"})["managed_nodes"]

@@ -1,12 +1,23 @@
-"""Persistent MAVSDK-backed PX4 command transport."""
+"""Persistent MAVSDK-backed PX4 command transport.
+
+The Runtime API is a client of the PX4 link: ``mavsdk_server`` runs as its own
+unit (``iii-px4-link.service``) on the profile's MAVLink endpoint and serves
+gRPC on ``127.0.0.1:50051`` (``III_PX4_LINK_GRPC_PORT``). It keeps running
+through Runtime API and system daemon restarts; the daemon is its other
+client (flight data, PX4 clock, PX4 log downloads). The Runtime API uses it for
+flight commands, the GUI's telemetry and PX4 parameters, and never starts a
+``mavsdk_server`` of its own.
+"""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import inspect
+import math
+import os
 import threading
 from typing import Any
 
@@ -26,6 +37,52 @@ from .dispatch import DispatchRegistry
 from .events import RuntimeEventLog
 
 
+_DEFAULT_CONNECTION_TIMEOUT_SECONDS = 12.0
+PX4_LINK_GRPC_HOST = "127.0.0.1"
+PX4_LINK_GRPC_PORT = 50051
+PX4_LINK_GRPC_PORT_ENVIRONMENT = "III_PX4_LINK_GRPC_PORT"
+
+
+def px4_link_endpoint(environ: dict[str, str] | None = None) -> str:
+    """The PX4 link's gRPC address, ``127.0.0.1:<III_PX4_LINK_GRPC_PORT>``."""
+    source = os.environ if environ is None else environ
+    raw = (source.get(PX4_LINK_GRPC_PORT_ENVIRONMENT) or "").strip()
+    port = PX4_LINK_GRPC_PORT
+    if raw:
+        try:
+            port = int(raw)
+        except ValueError as exc:
+            raise ValueError(f"{PX4_LINK_GRPC_PORT_ENVIRONMENT} must be a port number, not {raw!r}") from exc
+        if not 1 <= port <= 65535:
+            raise ValueError(f"{PX4_LINK_GRPC_PORT_ENVIRONMENT} must be in [1, 65535]")
+    return f"{PX4_LINK_GRPC_HOST}:{port}"
+
+
+PX4_LINK_MAVLINK_ENVIRONMENT = ("III_PX4_LINK_ENDPOINT", "III_RUNTIME_API_PX4_MAVLINK_ENDPOINT")
+PX4_LINK_DEFAULT_MAVLINK_ENDPOINT = "udpin://0.0.0.0:14540"
+
+
+def px4_link_mavlink_endpoint(environ: dict[str, str] | None = None) -> str:
+    """The MAVLink endpoint the PX4 link serves (as ``scripts/px4_link/run_px4_link.sh`` picks it)."""
+    source = os.environ if environ is None else environ
+    for name in PX4_LINK_MAVLINK_ENVIRONMENT:
+        value = (source.get(name) or "").strip()
+        if value:
+            return value
+    return PX4_LINK_DEFAULT_MAVLINK_ENDPOINT
+
+
+def _split_endpoint(endpoint: str) -> tuple[str, int]:
+    text = endpoint.strip()
+    for prefix in ("grpc://", "http://"):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+    host, separator, port = text.rpartition(":")
+    if not separator or not host:
+        return text or PX4_LINK_GRPC_HOST, PX4_LINK_GRPC_PORT
+    return host, int(port)
+
+
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -36,6 +93,7 @@ class Px4CommandTelemetry:
     flight_mode: str | None = None
     nav_state: str | None = None
     in_air: bool | None = None
+    arming_checks_passed: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -51,8 +109,12 @@ class Px4CommandTransportStatus:
     flight_mode: str | None = None
     nav_state: str | None = None
     in_air: bool | None = None
+    arming_checks_passed: bool | None = None
     reconnect_attempts: int = 0
     last_error: str | None = None
+    # The PX4 link's MAVLink endpoint (``endpoint`` is its gRPC address);
+    # flight drivers check it to prove which PX4 this runtime commands.
+    mavlink_endpoint: str | None = None
 
     @property
     def command_available(self) -> bool:
@@ -62,6 +124,7 @@ class Px4CommandTransportStatus:
         return {
             "enabled": self.enabled,
             "endpoint": self.endpoint,
+            "mavlink_endpoint": self.mavlink_endpoint,
             "connected": self.connected,
             "source_availability": self.source_availability,
             "degraded_reason": self.degraded_reason,
@@ -71,6 +134,7 @@ class Px4CommandTransportStatus:
             "flight_mode": self.flight_mode,
             "nav_state": self.nav_state,
             "in_air": self.in_air,
+            "arming_checks_passed": self.arming_checks_passed,
             "reconnect_attempts": self.reconnect_attempts,
             "last_error": self.last_error,
             "command_available": self.command_available,
@@ -91,6 +155,7 @@ class Px4CommandTransportStatus:
             in_air=self.in_air,
             nav_state=self.nav_state,
             flight_mode=self.flight_mode,
+            arming_checks_passed=self.arming_checks_passed,
         )
 
 
@@ -102,14 +167,31 @@ class MavsdkSystemFactoryUnavailable(RuntimeError):
 
 
 async def default_mavsdk_system_factory(endpoint: str) -> Any:
+    """A MAVSDK System on the shared PX4 link's ``mavsdk_server``.
+
+    ``endpoint`` is the server's gRPC ``host:port``. With a server address
+    MAVSDK starts no ``mavsdk_server`` of its own; ``connect()`` only opens
+    the gRPC channel. The link's system and component ids are the unit's.
+    """
     try:
         from mavsdk import System
     except ImportError as exc:
         raise MavsdkSystemFactoryUnavailable("mavsdk Python package is not installed") from exc
 
-    system = System()
-    await system.connect(system_address=endpoint)
+    host, port = _split_endpoint(endpoint)
+    system = System(mavsdk_server_address=host, port=port)
+    await system.connect()
     return system
+
+
+async def _close_mavsdk_system(system: Any) -> None:
+    """Close a transport that can be closed (test doubles); a System on the
+    shared server only drops its gRPC channel, never the server."""
+    close = getattr(system, "close", None)
+    if callable(close):
+        result = close()
+        if inspect.isawaitable(result):
+            await result
 
 
 class PersistentPx4CommandAdapter:
@@ -123,17 +205,24 @@ class PersistentPx4CommandAdapter:
     def __init__(
         self,
         *,
-        endpoint: str = "udpin://0.0.0.0:14540",
+        endpoint: str | None = None,
+        mavlink_endpoint: str | None = None,
         enabled: bool = True,
         system_factory: MavsdkSystemFactory | None = None,
         reconnect_backoff_seconds: float = 1.0,
         stale_after_seconds: float = 3.0,
+        connection_timeout_seconds: float = _DEFAULT_CONNECTION_TIMEOUT_SECONDS,
     ):
+        if not math.isfinite(connection_timeout_seconds) or connection_timeout_seconds <= 0.0:
+            raise ValueError("connection_timeout_seconds must be a positive finite value")
+        # The PX4 link's gRPC address (``iii-px4-link.service``).
+        endpoint = endpoint or px4_link_endpoint()
         self.endpoint = endpoint
         self.enabled = enabled
         self.system_factory = system_factory or default_mavsdk_system_factory
         self.reconnect_backoff_seconds = reconnect_backoff_seconds
         self.stale_after_seconds = stale_after_seconds
+        self.connection_timeout_seconds = connection_timeout_seconds
         self._system: Any | None = None
         self._monitor_task: asyncio.Task | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -142,6 +231,7 @@ class PersistentPx4CommandAdapter:
         self._status = Px4CommandTransportStatus(
             enabled=enabled,
             endpoint=endpoint,
+            mavlink_endpoint=mavlink_endpoint or px4_link_mavlink_endpoint(),
             connected=False,
             source_availability=SourceAvailability.DEGRADED.value,
             degraded_reason=(
@@ -199,7 +289,7 @@ class PersistentPx4CommandAdapter:
             and status.last_update_at is not None
             and (datetime.now(timezone.utc) - status.last_update_at).total_seconds() > self.stale_after_seconds
         ):
-            return self._status_with(
+            status = self._status_with(
                 status,
                 connected=False,
                 source_availability=SourceAvailability.DEGRADED.value,
@@ -223,6 +313,42 @@ class PersistentPx4CommandAdapter:
         await self._require_connected().action.hold()
         return self.cached_telemetry()
 
+    async def read_parameters(self, names: Iterable[str]) -> dict[str, int | float | None]:
+        """PX4 parameter values by name; None for one that cannot be read.
+
+        A parameter is int32 or float32 and MAVSDK reads each through its own
+        call, so the integer read is tried first and the float read second.
+        """
+        param = self._require_connected().param
+        values: dict[str, int | float | None] = {}
+        for name in names:
+            value: int | float | None = None
+            for read in (param.get_param_int, param.get_param_float):
+                try:
+                    value = await read(name)
+                    break
+                except Exception:
+                    continue
+            values[name] = value
+        return values
+
+    async def stored_mission_items(self) -> int:
+        """The number of mission items PX4 holds (a plan uploaded from a ground station)."""
+        system = self._require_connected()
+        items = await asyncio.wait_for(system.mission_raw.download_mission(), timeout=15.0)
+        return len(items)
+
+    async def write_parameter(self, name: str, value: int | float) -> None:
+        """Set one PX4 parameter with the type of the given value."""
+        param = self._require_connected().param
+        if isinstance(value, float):
+            await param.set_param_float(name, value)
+        else:
+            await param.set_param_int(name, int(value))
+
+    async def reboot_flight_controller(self) -> None:
+        await self._require_connected().action.reboot()
+
     def cached_telemetry(self) -> Px4CommandTelemetry:
         """Return the persistent monitor's latest telemetry without blocking.
 
@@ -238,6 +364,7 @@ class PersistentPx4CommandAdapter:
             flight_mode=status.flight_mode,
             nav_state=status.nav_state,
             in_air=status.in_air,
+            arming_checks_passed=status.arming_checks_passed,
         )
 
     async def telemetry_snapshot(self) -> Px4CommandTelemetry:
@@ -260,14 +387,24 @@ class PersistentPx4CommandAdapter:
                 self._set_status(
                     connected=False,
                     source_availability=SourceAvailability.UNAVAILABLE.value,
-                    degraded_reason="connecting to PX4 MAVSDK command transport",
+                    degraded_reason=f"connecting to the PX4 link at {self.endpoint}",
                     last_error=None,
                     increment_reconnect=True,
                 )
-                self._system = await self._create_system()
-                connected = await self._wait_connected(self._system)
+                loop = asyncio.get_running_loop()
+                attempt_deadline = loop.time() + self.connection_timeout_seconds
+                self._system = await self._create_system(attempt_deadline)
+                remaining = attempt_deadline - loop.time()
+                if remaining <= 0.0:
+                    raise TimeoutError("PX4 MAVSDK connection attempt timed out")
+                try:
+                    connected = await asyncio.wait_for(
+                        self._wait_connected(self._system), timeout=remaining
+                    )
+                except TimeoutError as exc:
+                    raise TimeoutError("PX4 MAVSDK connection attempt timed out") from exc
                 if not connected:
-                    raise TimeoutError("PX4 MAVSDK connection timed out")
+                    raise TimeoutError("PX4 MAVSDK connection attempt timed out")
                 now = _utc_now()
                 self._set_status(
                     connected=True,
@@ -288,16 +425,28 @@ class PersistentPx4CommandAdapter:
                     degraded_reason="PX4 MAVSDK command transport unavailable",
                     last_error=str(exc),
                 )
-                await self._close_system()
+                try:
+                    await self._close_system()
+                except Exception as cleanup_exc:
+                    self._set_status(last_error=f"{exc}; PX4 cleanup failed: {cleanup_exc}")
                 try:
                     await asyncio.wait_for(self._stopped.wait(), timeout=self.reconnect_backoff_seconds)
                 except TimeoutError:
                     pass
 
-    async def _create_system(self) -> Any:
+    async def _create_system(self, deadline: float) -> Any:
         created = self.system_factory(self.endpoint)
         if inspect.isawaitable(created):
-            return await created
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0.0:
+                raise TimeoutError("PX4 MAVSDK connection attempt timed out during factory")
+            try:
+                return await asyncio.wait_for(created, timeout=remaining)
+            except TimeoutError as exc:
+                raise TimeoutError("PX4 MAVSDK connection attempt timed out during factory") from exc
+        if asyncio.get_running_loop().time() >= deadline:
+            await _close_mavsdk_system(created)
+            raise TimeoutError("PX4 MAVSDK connection attempt timed out during factory")
         return created
 
     async def _wait_connected(self, system: Any) -> bool:
@@ -315,6 +464,13 @@ class PersistentPx4CommandAdapter:
             asyncio.create_task(self._watch_telemetry(system.telemetry.flight_mode(), "flight_mode")),
             asyncio.create_task(self._watch_telemetry(system.telemetry.in_air(), "in_air")),
         ]
+        health = getattr(system.telemetry, "health", None)
+        if callable(health):
+            tasks.append(
+                asyncio.create_task(
+                    self._watch_telemetry(health(), "arming_checks_passed")
+                )
+            )
         try:
             done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
@@ -356,6 +512,7 @@ class PersistentPx4CommandAdapter:
                     "flight_mode": current.flight_mode,
                     "nav_state": current.nav_state,
                     "in_air": current.in_air,
+                    "arming_checks_passed": current.arming_checks_passed,
                 }
                 if field_name == "armed":
                     fields["armed"] = bool(value)
@@ -364,6 +521,10 @@ class PersistentPx4CommandAdapter:
                     fields["nav_state"] = self._normalise_nav_state(str(value))
                 elif field_name == "in_air":
                     fields["in_air"] = bool(value)
+                elif field_name == "arming_checks_passed":
+                    fields["arming_checks_passed"] = bool(
+                        getattr(value, "is_armable", False)
+                    )
                 self._status = self._status_with(
                     current,
                     connected=True,
@@ -376,14 +537,18 @@ class PersistentPx4CommandAdapter:
     async def _close_system(self) -> None:
         system = self._system
         self._system = None
+        current_status = self.status()
+        self._set_status(
+            connected=False,
+            source_availability=SourceAvailability.DEGRADED.value,
+            degraded_reason=(
+                current_status.degraded_reason
+                or "PX4 MAVSDK command transport is disconnected"
+            ),
+        )
         if system is None:
             return
-        close = getattr(system, "close", None)
-        if close is None:
-            return
-        result = close()
-        if inspect.isawaitable(result):
-            await result
+        await _close_mavsdk_system(system)
 
     def _require_connected(self) -> Any:
         status = self.status()
@@ -407,6 +572,7 @@ class PersistentPx4CommandAdapter:
             flight_mode=telemetry.flight_mode,
             nav_state=telemetry.nav_state,
             in_air=telemetry.in_air,
+            arming_checks_passed=telemetry.arming_checks_passed,
             last_update_at=_utc_now(),
         )
 
@@ -426,6 +592,7 @@ class PersistentPx4CommandAdapter:
         return Px4CommandTransportStatus(
             enabled=bool(values["enabled"]),
             endpoint=str(values["endpoint"]),
+            mavlink_endpoint=values.get("mavlink_endpoint"),
             connected=bool(values["connected"]),
             source_availability=str(values["source_availability"]),
             degraded_reason=values["degraded_reason"],
@@ -435,6 +602,7 @@ class PersistentPx4CommandAdapter:
             flight_mode=values["flight_mode"],
             nav_state=values["nav_state"],
             in_air=values["in_air"],
+            arming_checks_passed=values["arming_checks_passed"],
             reconnect_attempts=int(values["reconnect_attempts"]),
             last_error=values["last_error"],
         )
@@ -477,6 +645,7 @@ class Px4CommandHandlers:
         command_gate: Any | None = None,
         transition_tracker: Any | None = None,
         hold_reconciler: Any | None = None,
+        landing_timeout_seconds: float = 60.0,
     ):
         self.adapter = adapter
         self.event_log = event_log
@@ -484,6 +653,7 @@ class Px4CommandHandlers:
         self.command_gate = command_gate
         self.transition_tracker = transition_tracker
         self.hold_reconciler = hold_reconciler
+        self.landing_timeout_seconds = landing_timeout_seconds
 
     def register(self, registry: DispatchRegistry) -> None:
         for command_id in PX4_COMMANDS:
@@ -554,7 +724,11 @@ class Px4CommandHandlers:
                 command_id=request.command_id,
                 request_id=request.request_id,
                 target=PX4_TRANSITION_TARGETS[request.command_id],
-                timeout_seconds=PX4_TRANSITION_TIMEOUT_SECONDS.get(request.command_id),
+                timeout_seconds=(
+                    self.landing_timeout_seconds
+                    if request.command_id == CommandId.PX4_LAND.value
+                    else PX4_TRANSITION_TIMEOUT_SECONDS.get(request.command_id)
+                ),
             )
         if self.hold_reconciler is not None and request.command_id == CommandId.PX4_HOLD.value:
             self.hold_reconciler.record_hold(
@@ -657,6 +831,7 @@ def register_px4_command_handlers(
     command_gate: Any | None = None,
     transition_tracker: Any | None = None,
     hold_reconciler: Any | None = None,
+    landing_timeout_seconds: float = 60.0,
 ) -> Px4CommandHandlers:
     handlers = Px4CommandHandlers(
         adapter=adapter,
@@ -665,6 +840,7 @@ def register_px4_command_handlers(
         command_gate=command_gate,
         transition_tracker=transition_tracker,
         hold_reconciler=hold_reconciler,
+        landing_timeout_seconds=landing_timeout_seconds,
     )
     handlers.register(registry)
     return handlers

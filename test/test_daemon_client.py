@@ -3,7 +3,7 @@ import socketserver
 import threading
 from types import SimpleNamespace
 
-from iii_drone_runtime.daemon.client import DaemonClient
+from iii_drone_runtime.daemon.client import DaemonClient, DaemonCommandRefused
 
 
 class _Handler(socketserver.StreamRequestHandler):
@@ -66,3 +66,105 @@ def test_ensure_running_starts_systemd_daemon_service(tmp_path, monkeypatch):
 
     assert calls
     assert calls[0][0][-3:] == ["systemctl", "start", "test-iii-daemon.service"]
+
+
+def test_stop_sends_a_reason_only_when_given(tmp_path, monkeypatch):
+    socket_path = tmp_path / "daemon.sock"
+    monkeypatch.setenv("III_SYSTEM_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("III_SYSTEM_DAEMON_SOCKET", str(socket_path))
+    server = socketserver.ThreadingUnixStreamServer(str(socket_path), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = DaemonClient()
+        plain = client.stop(cleanup=True, select_nodes=[], include_dependencies=False)["echo"]
+        assert "reason" not in plain
+        reasoned = client.stop(
+            cleanup=True, select_nodes=[], include_dependencies=False, reason="operator stop"
+        )["echo"]
+        assert reasoned["reason"] == "operator stop"
+        assert reasoned["command"] == "stop"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=1.0)
+
+
+class _FlightDataHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        request = json.loads(self.rfile.readline().decode("utf-8"))
+        if request["command"] == "flight_data_status":
+            response = {"ok": True, "result": {"root": "/r", "profile": "opti_track", "flight": None}}
+        else:
+            response = {
+                "ok": False,
+                "code": "PX4_LOG_DOWNLOAD_IN_PROGRESS",
+                "error": "PX4 log 2026-12-02_14-03-01Z.ulg still downloading: 40 %, about 42 s left",
+                "px4_log": {"blocking": True, "file": "2026-12-02_14-03-01Z.ulg", "progress": 0.4},
+            }
+        self.wfile.write((json.dumps(response) + "\n").encode("utf-8"))
+
+
+def test_flight_data_status_and_a_coded_refusal(tmp_path, monkeypatch):
+    socket_path = tmp_path / "daemon.sock"
+    monkeypatch.setenv("III_SYSTEM_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("III_SYSTEM_DAEMON_SOCKET", str(socket_path))
+    server = socketserver.ThreadingUnixStreamServer(str(socket_path), _FlightDataHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = DaemonClient()
+        assert client.flight_data_status() == {"root": "/r", "profile": "opti_track", "flight": None}
+        try:
+            client.restart(cold=False, select_nodes=[], include_dependencies=False)
+        except DaemonCommandRefused as exc:
+            assert isinstance(exc, RuntimeError)
+            assert exc.code == "PX4_LOG_DOWNLOAD_IN_PROGRESS"
+            assert "42 s left" in str(exc)
+            assert exc.px4_log["file"] == "2026-12-02_14-03-01Z.ulg"
+            assert exc.details() == {"daemon_code": "PX4_LOG_DOWNLOAD_IN_PROGRESS", "px4_log": exc.px4_log}
+        else:
+            raise AssertionError("a coded refusal must raise DaemonCommandRefused")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=1.0)
+
+
+class _RebootHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        request = json.loads(self.rfile.readline().decode("utf-8"))
+        refusal = {"code": "III_RUNNING", "reason": "III's flight stack is running", "resolve": "stop III",
+                   "overridable": False}
+        if request["command"] == "px4_reboot_status":
+            response = {"ok": True, "result": {"px4_reboot": {"active": True, "state": "returning", "id": 3}}}
+        elif request.get("check"):
+            response = {"ok": True, "result": {"allowed": False, "refusals": [refusal], "iii_running": ["a"]}}
+        elif request.get("force"):
+            response = {"ok": True, "result": {"allowed": True, "refusals": [], "px4_reboot": {"state": "sending"}}}
+        else:
+            response = {"ok": False, "code": "PX4_REBOOT_REFUSED", "error": refusal["reason"],
+                        "refusals": [refusal], "iii_running": ["a"]}
+        self.wfile.write((json.dumps(response) + "\n").encode("utf-8"))
+
+
+def test_px4_reboot_requests_and_refusals_come_back_as_replies(tmp_path, monkeypatch):
+    socket_path = tmp_path / "daemon.sock"
+    monkeypatch.setenv("III_SYSTEM_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("III_SYSTEM_DAEMON_SOCKET", str(socket_path))
+    server = socketserver.ThreadingUnixStreamServer(str(socket_path), _RebootHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = DaemonClient()
+        check = client.px4_reboot(check=True)
+        assert check["ok"] is True and check["result"]["allowed"] is False
+        refused = client.px4_reboot()
+        assert refused["ok"] is False and refused["code"] == "PX4_REBOOT_REFUSED"
+        assert refused["refusals"][0]["code"] == "III_RUNNING" and refused["iii_running"] == ["a"]
+        assert client.px4_reboot(force=True)["result"]["px4_reboot"] == {"state": "sending"}
+        assert client.px4_reboot_status() == {"active": True, "state": "returning", "id": 3}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=1.0)

@@ -9,6 +9,7 @@ This repository owns:
   to GUI v2 and remote CLI workflows.
 - runtime-host adapters for systemd, ROS/DDS, MAVLink/MAVSDK, logs, map
   aggregation, and operator command handlers.
+- boot/session-aware runtime event emission for ordinary developer diagnostics.
 - small ROS-free geometry helpers used by runtime API map/projection shaping.
 
 `III-Drone-Runtime` runs on the runtime host: the devcontainer/runtime
@@ -26,9 +27,10 @@ Useful smoke/acceptance docs:
 - `../III-Drone-GC/docs/gui-v2-real-profile-acceptance.md`
 - `../III-Drone-GC/docs/gui-v2-security-checklist.md`
 
-The real-aircraft workflow is authoritative in
-`../../docs/field-inspection-operations.md`. Calibrated fixture staging in the
-sim E2E runner is test setup only and is never an onboard mission input.
+The real-aircraft workflow is authoritative in the workspace
+[`field-inspection-operations.md`](https://github.com/DIII-SDU-Group/III-Drone-ros2-ws/blob/main/docs/field-inspection-operations.md).
+Calibrated fixture staging in the sim E2E runner is test setup only and is never
+an onboard mission input.
 
 ## Dependencies
 
@@ -86,3 +88,165 @@ to inspection requires a fresh explicit `mission.activate` request and fresh
 eligibility validation. The inspection behavior tree's intentional recharge
 cycle is separate and is the only mechanism that retains interrupted inspection
 progress. There are no generic mission Resume, Abort, or Mission Land commands.
+
+## Profile Capabilities
+
+The `opti_track` profile flies flight basics in the OptiTrack lab: there is no
+cable, payload, powerline perception or overview. Its runtime accepts only an
+allowlist of commands (PX4 flight commands, mission activation, catalog and
+the `mission.proceed` intent, custom-operation activation/validate/cancel with
+`hover`, `fly_to_position` and `follow_waypoint_path`, configuration, runtime
+and the read-only flight data status and listing). Every other
+command, including one added later, is rejected before its handler with
+`ErrorCode.PROFILE_RESTRICTED` and `<thing> is not available in the opti_track
+profile`. `/identity` and the system domain advertise the profile's
+`ProfileCapabilities` so ground control can hide unavailable controls.
+
+Indoors PX4 positions from external vision. The runtime samples the pose
+relay's health (`/opti_track/pose_relay/health`) and PX4's estimator fusion
+flags at 2 Hz and reports them, with the EKF global origin, as the vehicle's
+`external_vision` block. The mission activation preflight there requires local
+position, the EKF origin, external-vision fusion of position, height and yaw,
+and a healthy pose relay instead of GPS, overview, powerline, pylon, start
+geometry and payload evidence.
+
+A mission mode whose installed specification sets
+`allow_activate_when_disarmed` (read from the selected catalog entry; anything
+unreadable counts as false) may start there from a disarmed aircraft landed
+off the cable, and the mission arms it: the preflight then requires "Aircraft
+ready to arm" (disarmed, landed, PX4 arming checks passed) instead of "Aircraft
+armed and airborne". Other modes, and every mode of the other profiles, start
+airborne as before.
+
+On aircraft profiles (`real`, `opti_track`) runtime lifecycle mutations
+(boot, start, stop, restart, shutdown, service control) require live fused PX4
+state showing the aircraft disarmed and landed; unknown, stale or disputed
+state refuses. `GET /clock/status` reports the onboard chrony settledness that
+gates arming and mission activation.
+
+## Gripper
+
+The payload domain shows the gripper only from fresh board frames: older than
+2.5 s it is `unknown` and the domain stale. `latest` also carries
+`gripper_status_age_s`, `gripper_commanded` (`open`/`close`/`unknown`, from
+the node's `gripper_commanded` topic) with `gripper_commanded_age_s`,
+`gripper_state` and `gripper_state_label` (`open` "Open", `armed` "Armed
+(waiting for cable)", `closed` "Closed (latched)", `opening` "Opening (board
+still reports CLOSED)", `unknown` "Unknown"), `gripper_last_refusal_reason`
+and `cable_hold_reason`.
+
+`cable_hold_reason` (`api/cable_hold.py`) is read-only evidence that the
+aircraft may hang on the cable, shown by the GUI: the gripper board reports
+CLOSED in a frame at most 2.5 s old, Core's combined drone awareness reports
+`ON_CABLE` (fresh), or a cable mission mode (`reach_cable`, `cable_charging`,
+`leave_cable`) is active or runs its tree. It refuses nothing: runtime
+lifecycle commands, the flight controller reboot, the PX4 parameter baseline
+and the daemon restart keep their own rules while the aircraft hangs on the
+cable, because the charger/gripper node adopts the board's state on start-up
+and never sends OPEN by itself.
+
+`payload.gripper.open` and `payload.gripper.close` take
+`GripperCommandParameters` (`iii_drone_contracts`). Without
+`operator_override` they are refused in Mission mode and during a custom
+operation action, and Open is refused (`forbidden`) unless the board reports
+OPEN in a fresh frame or the fused PX4 state shows the aircraft armed and in
+the air; the node's own refusal (`REFUSED`) and errors come back with its
+message. Close is never refused by that check. The GC frontend's Open and
+Close set `operator_override`: the command goes to the node whatever the
+mission, custom operation, PX4 or board state (only a profile without payload
+refuses it), with the service's `operator_override` set, so the node skips its
+OPEN gate, logs a WARN naming what it overrode and keeps an overridden OPEN
+until a CLOSE. The decision is in the event log with what it overrode, and the
+node's message is the response's `message`. `/cli/commands` refuses
+`operator_override`: it is the GUI's alone. The bench open service is the
+CLI's alone.
+
+## PX4 Link
+
+`mavsdk_server` runs as its own unit, `iii-px4-link.service`, on the profile's
+MAVLink endpoint and serves gRPC on `127.0.0.1:50051`
+(`III_PX4_LINK_GRPC_PORT`). It keeps running through Runtime API and system
+daemon restarts. The Runtime API (`api/px4_adapter.py`) is one of its clients,
+for flight commands (arm, takeoff, land, Hold), the GUI's telemetry and PX4
+parameters (the baseline check and apply); it never starts a `mavsdk_server`
+of its own. A lost link is retried with a fresh MAVSDK `System` on the same
+server.
+
+The flight controller reboot (`iii px4 reboot`, `api/px4_reboot.py`) is sent
+by the system daemon through the same link (daemon command `px4_reboot`).
+`GET /cli/px4/reboot` lists every refusal without rebooting, `POST
+/cli/px4/reboot` (`{"force": false}`) reboots, and `GET
+/cli/px4/reboot/status` follows the reboot. The Runtime API adds its fused
+vehicle gate (`--force` overrides only a state that cannot be read, never
+armed or in flight) and refuses while a baseline is being written. The daemon
+refuses unless PX4 reports disarmed and landed, no mission, custom operation,
+PX4 log download or lifecycle command runs, and III's flight stack is
+stopped. A baseline apply reboots through the same path; when that path
+refuses, the apply still writes and verifies the parameters and reports
+`reboot_needed` with the reason. While a reboot runs, a baseline apply is
+refused.
+
+A reboot drops PX4's link on purpose, so the Runtime API presents it as a
+planned reboot, not a fault (`api/flight_data_monitor.py`). The daemon's
+`px4_reboot` status (stages `sending`, `rebooting`, `returning`,
+`parameters`, then `done` or `failed`) is published in the `flight_data`
+domain (`px4_reboot`, with the Runtime API's `timeout_seconds` and
+`overdue`). While it runs within `PX4_REBOOT_TIMEOUT_SECONDS` (180 s, the
+CLI's `--timeout` default), the link's loss and return are info events
+(`px4_reboot`, `px4_link`), a PX4 log listing error is info, and the fused
+vehicle state stays stale (commands and runtime mutations stay refused) with a
+reason that names the reboot and its stage and `latest.px4_reboot`. A failed
+reboot, one past the timeout (`overdue`, after which the link's loss is a
+fault again) and a reboot that ends without the link warn.
+`III_RUNTIME_API_PX4_ENABLED=0` turns the client off.
+
+## Flight Data
+
+Flight data is owned by the system daemon (`iii-system-daemon`, Supervision);
+the workspace's `docs/flight-data.md` is the design. A flight runs from III
+boot, or the previous cut, to the next cut; the daemon decides the cuts from
+PX4's telemetry, records one bag per flight, keeps the III logs in the flight,
+lists PX4's logs at each cut and downloads them into the flight when `iii
+flight-data pull` asks (forwarded by `POST /cli/flight-data/px4-download`),
+keeps PX4's clock on UTC and applies the retention. III keeps running after a
+flight. Otherwise the Runtime API only reads:
+
+```
+/home/iii/ws/flight-data/<profile>/<UTC date>/<flight id>/
+    flight.yaml  timeline.jsonl  rosbag/  px4/  logs/<node>/output.log  logs/journal/
+```
+
+- Status: once a second the runtime reads the daemon's `flight_data` status
+  (`{"command": "flight_data_status"}`: the open flight, the recording, the
+  PX4 link, the PX4 logs, the storage and the flight controller reboot) and
+  publishes
+  it as the `flight_data` domain (`GET /flight-data/status`) together with the
+  flights read from the tree, newest first (`GET /flight-data/flights`: start,
+  end or cut off, flown or not, takeoffs, airborne time, missions, PX4 logs and
+  their state, bag and total size). Closed flights are measured once and again
+  only when their folders change. Changes become operator events:
+  `flight_data` (flight opened/closed, a disarm held open by a mission or the
+  gripper on the cable), `recording`, `px4_logs` (a download holding arming,
+  a log pulled, the rotation warning, missing logs, errors), `px4_link` and
+  `px4_reboot` (a planned reboot's link loss is info, see above).
+- Timeline: `GET /flight-data/flights/{id}/timeline` returns the flight's
+  `timeline.jsonl` events and the segments derived from them: ground before the
+  first arm, each airborne stretch (takeoff to landing), each mission run and
+  each custom operation; a stretch still running in the open flight has no end.
+- CLI: `GET /cli/flight-data/status` returns the daemon's object as-is, or
+  `{"available": false, "error": ...}`; `flight_data.status` and
+  `flight_data.list` are the read-only commands.
+- PX4 log refusals: while the log PX4 closed at the last cut downloads
+  (`px4_log.blocking`), the daemon refuses boot, start, restart and shutdown
+  with `PX4_LOG_DOWNLOAD_IN_PROGRESS` and a message naming the file, progress
+  and time left; the runtime commands reject with that message
+  (`ErrorCode.CONFLICT`, `details.daemon_code`, `details.px4_log`). The
+  runtime itself refuses a mission start (`mission.activate`), a PX4
+  parameter baseline apply and with it the flight controller reboot with the
+  same kind of message. Flight commands (arm, takeoff, land, Hold) are never
+  refused for it, and the back-fill of older logs never blocks.
+- Preflight: `storage` is the daemon's `storage.free_bytes` (at least 1 GiB);
+  the advisory `flight_recorder` item is the daemon's recording.
+- Logs: the runtime's log sources (`GET /logs/sources`, which names the flight
+  as `session`) are the open flight's `logs/`: each node's `output.log` and
+  the journals, else the newest flight's.
