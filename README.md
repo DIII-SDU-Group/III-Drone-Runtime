@@ -124,27 +124,7 @@ state showing the aircraft disarmed and landed; unknown, stale or disputed
 state refuses. `GET /clock/status` reports the onboard chrony settledness that
 gates arming and mission activation.
 
-## Cable Hold
-
-A perched aircraft hangs disarmed under the power line, held only by the
-magnetic gripper, and PX4 reports it disarmed and landed. `api/cable_hold.py`
-applies Supervision's one rule (`iii_drone_supervision.cable_hold`) to this
-API's own caches: the aircraft may be on the cable while the gripper board
-reports CLOSED in a frame at most 2.5 s old, Core's combined drone awareness
-reports `ON_CABLE` (fresh) or a cable mission mode (`reach_cable`,
-`cable_charging`, `leave_cable`) is active or runs its tree. Then, for every
-profile including sim and hil and never overridably, the API refuses
-`runtime.stop`, `restart`, `shutdown`, `parameter_cold_restart` and
-`service.start`/`stop`/`restart` (boot and start stop nothing and stay
-allowed), the flight controller reboot (`III_CABLE_HOLD`, not overridable by
-`force`), the PX4 parameter baseline apply, `POST /runtime/daemon/restart`
-(HTTP 409; a daemon start stays allowed) and constant parameter writes.
-`GET /cli/cable-hold` reports it (`{"code", "held", "reason", "resolve",
-"gripper_known_open", "gripper_closed", "max_gripper_status_age_s", "inputs":
-{"gripper_status", "gripper_status_label", "gripper_status_age_s",
-"on_cable", "active_mission_mode"}, "available", "error", "source"}`), as does
-`latest.cable_hold` of `GET /cli/vehicle/status`; `iii deploy dev`, `iii
-deploy missions` and `iii host provision` read it.
+## Gripper
 
 The payload domain shows the gripper only from fresh board frames: older than
 2.5 s it is `unknown` and the domain stale. `latest` also carries
@@ -152,13 +132,34 @@ The payload domain shows the gripper only from fresh board frames: older than
 the node's `gripper_commanded` topic) with `gripper_commanded_age_s`,
 `gripper_state` and `gripper_state_label` (`open` "Open", `armed` "Armed
 (waiting for cable)", `closed` "Closed (latched)", `opening` "Opening (board
-still reports CLOSED)", `unknown` "Unknown"), `gripper_last_refusal_reason`,
-`gripper_open_precheck` (why Open would be refused now) and
-`cable_hold_reason`. `payload.gripper.open` is refused (`forbidden`) unless
-the board reports OPEN in a fresh frame or the fused PX4 state shows the
-aircraft armed and in the air; the node's own refusal (`REFUSED`) and errors
-come back with its message. Close is never refused by that check. The bench
-open service is the CLI's alone.
+still reports CLOSED)", `unknown` "Unknown"), `gripper_last_refusal_reason`
+and `cable_hold_reason`.
+
+`cable_hold_reason` (`api/cable_hold.py`) is read-only evidence that the
+aircraft may hang on the cable, shown by the GUI: the gripper board reports
+CLOSED in a frame at most 2.5 s old, Core's combined drone awareness reports
+`ON_CABLE` (fresh), or a cable mission mode (`reach_cable`, `cable_charging`,
+`leave_cable`) is active or runs its tree. It refuses nothing: runtime
+lifecycle commands, the flight controller reboot, the PX4 parameter baseline
+and the daemon restart keep their own rules while the aircraft hangs on the
+cable, because the charger/gripper node adopts the board's state on start-up
+and never sends OPEN by itself.
+
+`payload.gripper.open` and `payload.gripper.close` take
+`GripperCommandParameters` (`iii_drone_contracts`). Without
+`operator_override` they are refused in Mission mode and during a custom
+operation action, and Open is refused (`forbidden`) unless the board reports
+OPEN in a fresh frame or the fused PX4 state shows the aircraft armed and in
+the air; the node's own refusal (`REFUSED`) and errors come back with its
+message. Close is never refused by that check. The GC frontend's Open and
+Close set `operator_override`: the command goes to the node whatever the
+mission, custom operation, PX4 or board state (only a profile without payload
+refuses it), with the service's `operator_override` set, so the node skips its
+OPEN gate, logs a WARN naming what it overrode and keeps an overridden OPEN
+until a CLOSE. The decision is in the event log with what it overrode, and the
+node's message is the response's `message`. `/cli/commands` refuses
+`operator_override`: it is the GUI's alone. The bench open service is the
+CLI's alone.
 
 ## PX4 Link
 

@@ -16,8 +16,9 @@ class _FakeGripperService:
     def __init__(self):
         self.commands = []
 
-    def command(self, command):
+    def command(self, command, *, operator_override=False):
         self.commands.append(command)
+        self.overrides = [*getattr(self, "overrides", []), operator_override]
         return {"success": True, "command": command, "service_name": "/payload/charger_gripper/gripper_command"}
 
 
@@ -254,6 +255,22 @@ def test_gripper_commands_reject_during_active_custom_operation_with_explicit_re
     assert response.json()["accepted"] is False
     assert "custom operation action is active" in response.json()["rejection"]["message"]
     assert service.commands == []
+
+
+def test_the_guis_operator_override_goes_past_mission_mode_and_a_custom_operation():
+    for active in ({"mission_active": True}, {"operation_active": True}):
+        service = _FakeGripperService()
+        client = _client(gripper_service=service, **active)
+        headers = _headers(client)
+        for index, command_id in enumerate((CommandId.PAYLOAD_GRIPPER_OPEN.value, CommandId.PAYLOAD_GRIPPER_CLOSE.value)):
+            response = client.post(
+                "/commands/actions/start",
+                headers=headers,
+                json={"request_id": f"gui-{index}", "command_id": command_id,
+                      "parameters": {"operator_override": True}},
+            )
+            assert response.json()["accepted"] is True, response.json()
+        assert service.commands == ["open", "close"] and service.overrides == [True, True]
 
 
 def test_payload_status_turns_stale_when_the_board_goes_silent():

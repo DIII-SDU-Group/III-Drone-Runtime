@@ -1,36 +1,9 @@
-"""Physical vehicle-state safeguards for runtime mutations.
-
-Two parts decide a runtime mutation (``RuntimeMutationGate``):
-
-- the cable hold (``api.cable_hold``, Supervision's ``cable_hold`` rule), for
-  every profile including sim and hil: while the aircraft may hang on the
-  cable, ``CABLE_HOLD_GATED_COMMANDS`` are refused and nothing overrides it;
-- the live vehicle state (aircraft profiles only): disarmed and landed,
-  known, fresh and agreed by its sources.
-"""
+"""Physical vehicle-state safeguards for runtime mutations."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Callable
-
-# The commands that stop, restart or reboot onboard software: refused while
-# the aircraft may hang on the cable. Boot and start stop nothing (and bring
-# a stopped gripper node back), so they stay allowed.
-CABLE_HOLD_GATED_COMMANDS = frozenset(
-    {
-        "runtime.stop",
-        "runtime.restart",
-        "runtime.parameter_cold_restart",
-        "runtime.shutdown",
-        "runtime.service.start",
-        "runtime.service.stop",
-        "runtime.service.restart",
-        "px4.reboot",
-        "px4.parameter_baseline.apply",
-        "runtime.daemon.restart",
-    }
-)
 
 
 @dataclass(frozen=True)
@@ -107,16 +80,10 @@ class RuntimeMutationGate:
         *,
         profile: str | None = None,
         state_provider: Callable[[], VehicleSafetyState] | None = None,
-        cable_hold_provider: Callable[[], str | None] | None = None,
-        vehicle_gate: bool = True,
     ):
         self.profile = profile
-        # False: a profile that is no aircraft (only the cable hold applies).
-        self.vehicle_gate = vehicle_gate
         # A provider reads the live vehicle state for every decision.
         self.state_provider = state_provider
-        # Why the aircraft may hang on the cable now (api.cable_hold), or None.
-        self.cable_hold_provider = cable_hold_provider
         self.state = state or VehicleSafetyState(
             known=False, fresh=False, reason="vehicle state unknown"
         )
@@ -124,17 +91,8 @@ class RuntimeMutationGate:
     def update(self, state: VehicleSafetyState) -> None:
         self.state = state
 
-    def cable_hold_reason(self, command_id: str) -> str | None:
-        """The cable hold, for every profile; never overridable."""
-        if command_id not in CABLE_HOLD_GATED_COMMANDS or self.cable_hold_provider is None:
-            return None
-        return self.cable_hold_provider()
-
     def rejection_reason(self, command_id: str) -> str | None:
-        hold = self.cable_hold_reason(command_id)
-        if hold is not None:
-            return hold
-        if not self.vehicle_gate or self.profile in self._VIRTUAL_PROFILES:
+        if self.profile in self._VIRTUAL_PROFILES:
             return None
         state = self.state_provider() if self.state_provider is not None else self.state
         if not state.known:

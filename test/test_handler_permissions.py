@@ -42,8 +42,9 @@ class _FakeGripperService:
     def __init__(self):
         self.commands = []
 
-    def command(self, command):
+    def command(self, command, *, operator_override=False):
         self.commands.append(command)
+        self.overrides = [*getattr(self, "overrides", []), operator_override]
         return {"success": True, "command": command}
 
 

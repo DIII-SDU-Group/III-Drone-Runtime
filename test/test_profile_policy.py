@@ -198,7 +198,7 @@ def test_other_profiles_keep_payload_perception_and_cable_commands(profile):
 
     assert gripper["accepted"] is True
     assert mapper["accepted"] is True
-    assert ("command", ("close",), {}) in recorder.calls
+    assert ("command", ("close",), {"operator_override": False}) in recorder.calls
     # The intent reaches its handler, which judges the mission phase.
     assert intent["rejection"]["code"] != "profile_restricted"
     assert validate["accepted"] is True

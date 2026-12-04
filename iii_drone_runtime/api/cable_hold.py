@@ -1,52 +1,119 @@
-"""The cable hold as the Runtime API sees it (Supervision's ``cable_hold`` rule).
+"""The cable hold: read-only evidence that the aircraft may hang on the cable.
 
 A perched aircraft hangs disarmed under the power line, held only by the
-magnetic gripper, and PX4 reports it disarmed and landed. While it may hang
-there, nothing that restarts or reboots onboard software runs: the Runtime API
-refuses ``CABLE_HOLD_GATED_COMMANDS`` (runtime stop, restart, shutdown,
-service start/stop/restart and the parameter cold restart, the flight
-controller reboot and the PX4 parameter baseline apply, which reboots it), a
-system daemon restart (``POST /runtime/daemon/restart``) and constant
-parameter writes, for every profile (sim and hil too) and never overridably.
+magnetic gripper, and PX4 reports it disarmed and landed. The payload state
+names the evidence (``latest["cable_hold_reason"]``), and the GUI's Payload
+page and dashboard card show it beside the gripper. It refuses nothing:
+restarts, reboots, deployments and the GUI's gripper commands go ahead
+whatever it says (docs/charger-gripper-safety.md). A restart is safe because
+the charger/gripper node adopts the board's state on start-up and never sends
+OPEN by itself.
 
-The rule is ``iii_drone_supervision.cable_hold``; the evidence comes from the
-Runtime API's own caches:
+The evidence comes from the Runtime API's own caches:
 
-- the board's gripper status and its age (``PayloadStatusCache``);
-- Core's combined drone awareness: on the cable, fresh
+- the gripper board reports CLOSED (latched) in a frame at most
+  ``GRIPPER_STATUS_MAX_AGE_S`` old (``PayloadStatusCache``; the board reports
+  at 1 Hz, so one late frame is tolerated);
+- Core's combined drone awareness reports the aircraft on the cable, fresh
   (``DroneAwarenessCache``);
-- the mission mode that is active or runs its tree, fresh
-  (``MissionStatusCache.active_mode_key``).
+- a cable mission mode (``CABLE_MISSION_MODES``) is active or runs its tree,
+  fresh (``MissionStatusCache.active_mode_key``).
 
-``GET /cli/cable-hold`` reports ``describe()`` (``iii deploy dev``, ``iii
-deploy missions`` and ``iii host provision`` read it), and so does
-``latest["cable_hold"]`` of ``GET /cli/vehicle/status``.
+Evidence that is missing or stale adds nothing. The payload state uses the
+gripper freshness rules here too (``gripper_closed``, ``gripper_known_open``,
+``gripper_status_label``).
 """
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from dataclasses import dataclass
+import math
+from typing import Any, Callable, Iterable, Mapping
 
-from iii_drone_supervision.cable_hold import (
-    CABLE_HOLD_CODE,
-    NEVER_OVERRIDDEN,
-    RESOLVE,
-    CableHoldInputs,
-    cable_hold_reason,
-    describe,
-)
+GRIPPER_STATUS_OPEN = 0
+GRIPPER_STATUS_CLOSED = 1
+GRIPPER_STATUS_MAX_AGE_S = 2.5          # board at 1 Hz: one late frame
+CABLE_MISSION_MODES = frozenset({"reach_cable", "cable_charging", "leave_cable"})
 
-from .safety import CABLE_HOLD_GATED_COMMANDS
 
-__all__ = [
-    "CABLE_HOLD_CODE",
-    "CABLE_HOLD_GATED_COMMANDS",
-    "RESOLVE",
-    "RuntimeCableHold",
-]
+@dataclass(frozen=True)
+class CableHoldInputs:
+    gripper_status: int | None = None          # board GripperStatus value
+    gripper_status_age_s: float | None = None
+    on_cable: bool | None = None               # Core awareness drone_location == ON_CABLE (fresh)
+    active_mission_mode: str | None = None     # mode_key of the active / tree-running mission mode
+
+
+def _fresh(inputs: CableHoldInputs) -> bool:
+    age = inputs.gripper_status_age_s
+    if inputs.gripper_status is None or age is None:
+        return False
+    try:
+        age = float(age)
+    except (TypeError, ValueError):
+        return False
+    # A negative age is "no frame" (-1 in the messages); NaN is never fresh.
+    return math.isfinite(age) and 0.0 <= age <= GRIPPER_STATUS_MAX_AGE_S
+
+
+def gripper_closed(inputs: CableHoldInputs) -> bool:
+    """The board reports CLOSED (latched) in a fresh frame."""
+    return _fresh(inputs) and int(inputs.gripper_status) == GRIPPER_STATUS_CLOSED  # type: ignore[arg-type]
+
+
+def gripper_known_open(inputs: CableHoldInputs) -> bool:
+    """The board reports OPEN in a fresh frame."""
+    return _fresh(inputs) and int(inputs.gripper_status) == GRIPPER_STATUS_OPEN  # type: ignore[arg-type]
+
+
+def gripper_status_label(inputs: CableHoldInputs) -> str:
+    """``open`` / ``closed`` while fresh, else ``unknown``."""
+    if gripper_closed(inputs):
+        return "closed"
+    if gripper_known_open(inputs):
+        return "open"
+    return "unknown"
+
+
+def cable_hold_reason(inputs: CableHoldInputs) -> str | None:
+    """The evidence that the aircraft may hang on the cable now, or None."""
+    reasons: list[str] = []
+    if gripper_closed(inputs):
+        reasons.append("the gripper reports CLOSED (latched)")
+    if inputs.on_cable is True:
+        reasons.append("Core reports the aircraft on the cable")
+    mode = (inputs.active_mission_mode or "").strip()
+    if mode in CABLE_MISSION_MODES:
+        reasons.append(f"the cable mission mode {mode} is active")
+    return "; ".join(reasons) if reasons else None
+
+
+def _field(mode: Any, name: str) -> Any:
+    if isinstance(mode, Mapping):
+        return mode.get(name)
+    return getattr(mode, name, None)
+
+
+def active_mission_mode(modes: Iterable[Any] | None) -> str | None:
+    """The key of the mission mode that is active or runs its tree.
+
+    A cable mode wins when several are (a parent mode and the cable mode it
+    runs).
+    """
+    running: list[str] = []
+    for mode in modes or ():
+        key = str(_field(mode, "mode_key") or "").strip()
+        if key and (_field(mode, "active") is True or _field(mode, "tree_running") is True):
+            running.append(key)
+    for key in running:
+        if key in CABLE_MISSION_MODES:
+            return key
+    return running[0] if running else None
 
 
 class RuntimeCableHold:
+    """The cable hold's evidence from the Runtime API's caches."""
+
     def __init__(
         self,
         *,
@@ -71,31 +138,6 @@ class RuntimeCableHold:
         )
 
     def reason(self) -> str | None:
-        """Why nothing may restart now, or None. A reading that fails holds:
-        the evidence cannot show the aircraft off the cable."""
-        try:
-            return cable_hold_reason(self.inputs())
-        except Exception as exc:
-            return f"Cable hold: the Runtime API could not read the cable hold ({exc}): {NEVER_OVERRIDDEN}"
-
-    def describe(self) -> dict[str, Any]:
-        """``{"code", "held", "reason", "resolve", "gripper_known_open",
-        "gripper_closed", "max_gripper_status_age_s", "inputs", "available",
-        "source"}``."""
-        try:
-            described = describe(self.inputs())
-        except Exception as exc:
-            reason = self.reason()
-            return {
-                "code": CABLE_HOLD_CODE,
-                "held": True,
-                "reason": reason,
-                "resolve": RESOLVE,
-                "gripper_known_open": False,
-                "gripper_closed": False,
-                "inputs": {},
-                "available": False,
-                "error": str(exc),
-                "source": "runtime_api",
-            }
-        return {**described, "available": True, "error": None, "source": "runtime_api"}
+        """The evidence, or None. A reading that fails raises; the payload
+        state reports it as not evaluable."""
+        return cable_hold_reason(self.inputs())
