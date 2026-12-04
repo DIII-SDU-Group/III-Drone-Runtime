@@ -20,6 +20,7 @@ from iii_drone_contracts.envelopes import Freshness, SourceAvailability
 from iii_drone_runtime.api.app import RuntimeApiSettings, create_app
 from iii_drone_runtime.api.mission_status import MissionStatusCache
 from iii_drone_runtime.api.operation_status import CustomOperationStatusCache
+from iii_drone_runtime.api.payload import PayloadStatusCache
 
 from flight_data_fakes import flight_data_monitor
 
@@ -174,6 +175,14 @@ def _operation_cache(*, active=False):
     return cache
 
 
+def _board_open():
+    # The board reports the gripper OPEN: Open passes the Runtime's own check
+    # (payload.gripper_open_precheck) and the subsystem rules decide.
+    cache = PayloadStatusCache()
+    cache.handle_gripper_status(SimpleNamespace(gripper_status=0))
+    return cache
+
+
 def _client(*, mission_active=False, operation_active=False, configuration=None, gripper=None, pl_mapper=None):
     nav_state = "mission" if mission_active else "custom_operation" if operation_active else "hold"
     vehicle_state = VehicleDomainState(
@@ -193,6 +202,7 @@ def _client(*, mission_active=False, operation_active=False, configuration=None,
             operation_status=_operation_cache(active=operation_active),
             custom_operation_transport=_FakeOperationTransport(),
             gripper_service=gripper or _FakeGripperService(),
+            payload_status=_board_open(),
             pl_mapper_service=pl_mapper or _FakePLMapperService(),
             powerline_overview_service=_FakeOverviewService(),
             flight_data_monitor=flight_data_monitor(),

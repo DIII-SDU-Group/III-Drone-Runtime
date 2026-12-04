@@ -269,8 +269,15 @@ def test_payload_status_turns_stale_when_the_board_goes_silent():
     silent = cache.state()
     assert silent.freshness == "stale"
     assert silent.source_availability == "available"
-    assert silent.gripper_status == "closed"  # the last value stays visible
-    assert "silent for 4 s" in silent.degraded_reason
+    # A board frame older than 2.5 s is not the gripper's state: unknown,
+    # with its age (the cable hold and the Open check judge it the same way).
+    assert silent.gripper_status == "unknown"
+    assert silent.latest["gripper_status"] is None
+    assert silent.latest["gripper_status_age_s"] == PAYLOAD_STATUS_STALE_AFTER_SECONDS + 1
+    assert "the gripper status is 3.5 s old" in silent.degraded_reason
 
+    # The charger topics do not make the gripper fresh again; its next frame does.
     cache.handle_charging_power(SimpleNamespace(data=20.0))
-    assert cache.state().freshness == "fresh"
+    assert cache.state().freshness == "stale"
+    cache.handle_gripper_status(SimpleNamespace(gripper_status=1))
+    assert cache.state().freshness == "fresh" and cache.state().gripper_status == "closed"

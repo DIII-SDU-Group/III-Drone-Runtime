@@ -66,6 +66,16 @@ class MissionStatusCache:
                 return None
         return None
 
+    def active_mode_key(self) -> str | None:
+        """The fresh mission mode that is active or runs its tree (a cable mode
+        first), for the cable hold (Supervision's ``cable_hold``)."""
+        message = self._latest_message
+        if message is None or self._is_stale():
+            return None
+        from iii_drone_supervision.cable_hold import active_mission_mode
+
+        return active_mission_mode(getattr(message, "modes", None) or ())
+
     def mission_mode_id(self) -> int | None:
         message = self._latest_message
         if message is None:

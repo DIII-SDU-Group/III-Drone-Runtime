@@ -889,11 +889,15 @@ class ConfigurationPermissionGate:
         operation_state_provider: Callable[[], Any],
         vehicle_state_provider: Callable[[], Any],
         profile: str = "real",
+        cable_hold_provider: Callable[[], str | None] | None = None,
     ):
         self.mission_state_provider = mission_state_provider
         self.operation_state_provider = operation_state_provider
         self.vehicle_state_provider = vehicle_state_provider
         self.profile = profile
+        # Constant parameters take effect only through a cold restart, which
+        # never runs while the aircraft may hang on the cable (api.cable_hold).
+        self.cable_hold_provider = cable_hold_provider
 
     def mutating_permission(self, *, constant: bool = False) -> ConfigurationPermission:
         reasons: list[str] = []
@@ -911,6 +915,10 @@ class ConfigurationPermissionGate:
             reasons.append(
                 "configuration writes are disabled while a custom operation action is active"
             )
+        if constant and self.cable_hold_provider is not None:
+            hold = self.cable_hold_provider()
+            if hold:
+                reasons.append(f"constant parameters need a cold restart, which is refused: {hold}")
         if self.profile not in {"sim", "hil"}:
             vehicle = self.vehicle_state_provider()
             if vehicle.source_availability != SourceAvailability.AVAILABLE:

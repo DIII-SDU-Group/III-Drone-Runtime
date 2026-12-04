@@ -181,6 +181,8 @@ from .runtime_commands import RuntimeCommandHandlers
 from .px4_parameters import Px4ParameterBaseline
 from .px4_reboot import COMMAND_ID as PX4_REBOOT_COMMAND_ID, Px4Reboot
 from .safety import RuntimeMutationGate, vehicle_safety_state
+from .cable_hold import RESOLVE as CABLE_HOLD_RESOLVE, RuntimeCableHold
+from .payload import gripper_open_precheck
 from .session import SessionMetadata
 from .session_logs import RuntimeSessionLogs
 from .simulation import SimulationRuntimeController
@@ -578,12 +580,26 @@ def create_app(
     # but an aircraft must not lose its runtime in flight: runtime lifecycle
     # mutations follow the live fused PX4 state (the gate itself lets the
     # virtual HIL/SIM profiles through).
+    #
+    # The cable hold (api.cable_hold) comes first, for every profile (SIM and
+    # HIL exercise it too): while the aircraft may hang on the cable, nothing
+    # that stops, restarts or reboots onboard software runs, and nothing
+    # overrides it. Its evidence is this API's own caches.
+    runtime_cable_hold = RuntimeCableHold(
+        gripper_reading=lambda: runtime_payload_status.gripper_reading(),
+        awareness_state=lambda: runtime_drone_awareness.state(),
+        mission_mode=lambda: runtime_mission_status.active_mode_key(),
+    )
     runtime_mutation_gate = mutation_gate
-    if runtime_mutation_gate is None and runtime_settings.profile in AIRCRAFT_PROFILES:
+    if runtime_mutation_gate is None:
         runtime_mutation_gate = RuntimeMutationGate(
             profile=runtime_settings.profile,
             state_provider=lambda: vehicle_safety_state(runtime_px4_state.state()),
+            cable_hold_provider=runtime_cable_hold.reason,
+            vehicle_gate=runtime_settings.profile in AIRCRAFT_PROFILES,
         )
+    elif getattr(runtime_mutation_gate, "cable_hold_provider", None) is None:
+        runtime_mutation_gate.cable_hold_provider = runtime_cable_hold.reason
     # The flight controller reboot goes through the system daemon, which
     # owns the PX4 link (iii px4 reboot); the Runtime API adds its own
     # vehicle gate and the parameter baseline's write lock.
@@ -595,6 +611,8 @@ def create_app(
         baseline_applying=lambda: bool(
             getattr(runtime_px4_baseline, "applying", lambda: False)()
         ),
+        cable_hold=runtime_cable_hold.reason,
+        cable_hold_resolve=CABLE_HOLD_RESOLVE,
     )
     runtime_px4_baseline = px4_parameter_baseline or Px4ParameterBaseline(
         profile=runtime_settings.profile,
@@ -1322,6 +1340,18 @@ def create_app(
             event_sink=operation_event_sink,
         )
     )
+    def runtime_gripper_open_precheck() -> str | None:
+        """Why Open is refused before the gripper node is asked (payload.gripper_open_precheck)."""
+        return gripper_open_precheck(
+            runtime_payload_status.gripper_inputs(),
+            vehicle_safety_state(runtime_px4_state.state()),
+        )
+
+    # The payload state names why Open would be refused and the cable hold.
+    if getattr(runtime_payload_status, "open_precheck_provider", None) is None:
+        runtime_payload_status.open_precheck_provider = runtime_gripper_open_precheck
+    if getattr(runtime_payload_status, "cable_hold_provider", None) is None:
+        runtime_payload_status.cable_hold_provider = runtime_cable_hold.reason
     runtime_payload_permission = PayloadPermissionGate(
         mission_state_provider=effective_mission_state,
         operation_state_provider=lambda: operation_domain_state(),
@@ -1342,6 +1372,7 @@ def create_app(
             operation_state_provider=lambda: operation_domain_state(),
             vehicle_state_provider=lambda: runtime_px4_state.state(),
             profile=runtime_settings.profile,
+            cable_hold_provider=runtime_cable_hold.reason,
         ),
     )
 
@@ -1572,6 +1603,7 @@ def create_app(
                 node_provider=lambda: runtime_ros_executor.node
             ),
             event_log=event_log,
+            open_precheck=runtime_gripper_open_precheck,
         )
         register_perception_command_handlers(
             dispatcher,
@@ -2512,7 +2544,27 @@ def create_app(
 
         state = vehicle_state_with_awareness()
         runtime_state_bus.snapshot.vehicle = state
-        return state
+        # The CLI's restart gates also read the cable hold here
+        # (GET /cli/cable-hold is the same object).
+        response = state.model_copy(deep=True)
+        response.latest["cable_hold"] = runtime_cable_hold.describe()
+        return response
+
+    @app.get("/cli/cable-hold")
+    def cli_cable_hold() -> dict:
+        """Whether the aircraft may hang on the cable now (api.cable_hold).
+
+        ``{"code": "III_CABLE_HOLD", "held", "reason", "resolve",
+        "gripper_known_open", "gripper_closed", "max_gripper_status_age_s",
+        "inputs": {"gripper_status", "gripper_status_label",
+        "gripper_status_age_s", "on_cable", "active_mission_mode"},
+        "available", "error", "source": "runtime_api"}``. ``iii deploy
+        dev``, ``iii deploy missions`` and ``iii host provision`` refuse
+        while ``held`` (never overridable) and let ``--force`` past an
+        unreadable vehicle state only while ``gripper_known_open``.
+        """
+
+        return runtime_cable_hold.describe()
 
     @app.get("/cli/flight-data/status")
     def cli_flight_data_status() -> dict:
@@ -2578,7 +2630,11 @@ def create_app(
         # controller itself, so every profile needs live disarmed-and-landed
         # evidence.
         vehicle = vehicle_safety_state(runtime_px4_state.state())
-        reason = RuntimeMutationGate(vehicle).rejection_reason(command_id)
+        # The apply reboots the flight controller: never while the aircraft
+        # may hang on the cable (api.cable_hold), whatever the profile.
+        reason = runtime_cable_hold.reason()
+        if reason is None:
+            reason = RuntimeMutationGate(vehicle).rejection_reason(command_id)
         if reason is None:
             # The apply reboots the flight controller: never while the log
             # PX4 closed at the last cut still downloads.
@@ -2687,6 +2743,24 @@ def create_app(
         session_metadata: SessionMetadata = Depends(require_browser_session),
     ) -> dict:
         del session_metadata
+        # A daemon restart stops every III node (the gripper node among them):
+        # never while the aircraft may hang on the cable. A start of a daemon
+        # that is down stops nothing and stays allowed.
+        reason = runtime_mutation_gate.cable_hold_reason("runtime.daemon.restart")
+        if reason is not None:
+            event_log.record_command_decision(
+                command_id="runtime.daemon.restart",
+                request_id=f"daemon-restart-{uuid.uuid4()}",
+                accepted=False,
+                reason=reason,
+                source=EventSource.RUNTIME,
+                client_label=None,
+                mutating=True,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=reason,
+            )
         return runtime_system.restart_daemon().as_dict()
 
     @app.get("/runtime/daemon/nodes")

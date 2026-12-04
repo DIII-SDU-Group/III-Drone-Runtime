@@ -11,7 +11,11 @@ adds what only it knows, read right before forwarding:
   disarmed and landed, as for every runtime mutation. ``force`` overrides a
   state that cannot be read (unknown, stale, sources disagreeing), never
   "vehicle is armed" or "vehicle is in flight";
-- no ``iii px4 param-baseline`` write runs (its own lock).
+- no ``iii px4 param-baseline`` write runs (its own lock);
+- the aircraft may not hang on the cable (``api.cable_hold``: the gripper
+  reports CLOSED, Core reports it on the cable or a cable mission mode runs).
+  Never overridden by ``force``, for every profile; a parameter baseline
+  apply (which reboots) is refused the same way.
 
 ``state()`` reports every refusal without rebooting (``GET /cli/px4/reboot``,
 ``iii px4 reboot --dry-run`` and the CLI's look before ``--restart-iii``
@@ -29,6 +33,7 @@ import time
 from typing import Any
 
 COMMAND_ID = "px4.reboot"
+CABLE_HOLD = "III_CABLE_HOLD"
 VEHICLE_ARMED = "VEHICLE_ARMED"
 VEHICLE_NOT_LANDED = "VEHICLE_NOT_LANDED"
 VEHICLE_STATE_UNKNOWN = "VEHICLE_STATE_UNKNOWN"
@@ -75,10 +80,15 @@ class Px4Reboot:
         baseline_applying: Callable[[], bool] = lambda: False,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        cable_hold: Callable[[], str | None] | None = None,
+        cable_hold_resolve: str | None = None,
     ):
         self._daemon = daemon
         self._vehicle_reason = vehicle_reason
         self._baseline_applying = baseline_applying
+        # Why the aircraft may hang on the cable now (api.cable_hold), or None.
+        self._cable_hold = cable_hold
+        self._cable_hold_resolve = cable_hold_resolve
         self._sleep = sleep
         self._clock = clock
 
@@ -86,6 +96,13 @@ class Px4Reboot:
 
     def _runtime_refusals(self, *, for_baseline: bool = False) -> list[dict[str, Any]]:
         found: list[dict[str, Any]] = []
+        if self._cable_hold is not None:
+            try:
+                hold = self._cable_hold()
+            except Exception as exc:  # a hold that cannot be read holds
+                hold = f"Cable hold: the Runtime API could not read the cable hold ({exc})"
+            if hold:
+                found.append(refusal(CABLE_HOLD, hold, self._cable_hold_resolve))
         try:
             reason = self._vehicle_reason()
         except Exception as exc:
