@@ -89,6 +89,7 @@ from .configuration import (
     manifest_parameter_values,
     register_configuration_command_handlers,
 )
+from .configuration_living import LivingSetError, LivingSetMissing, read_living_set
 from .custom_operations import (
     POSITION_FRAMES,
     NonblockingCustomOperationClient,
@@ -2374,6 +2375,26 @@ def create_app(
             "status": state_value.model_dump(mode="json"),
             "manifest": manifest.model_dump(mode="json"),
         }
+
+    @app.get("/cli/configuration/living-set")
+    def cli_configuration_living_set(
+        runtime_profile: str | None = None, reference: str | None = None
+    ) -> dict:
+        """A runtime profile's living parameter set, read from this host's disk.
+
+        Read-only. Without ``reference`` the profile's active set; without
+        ``runtime_profile`` this host's profile. Works for a profile the
+        configuration server does not run and while the system is stopped
+        (``iii config diff --against profile:<other>``, ``iii config adopt``).
+        """
+
+        try:
+            living = read_living_set(runtime_profile, reference)
+        except LivingSetMissing as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None
+        except LivingSetError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+        return living.model_dump(mode="json")
 
     @app.post("/cli/configuration/mirror/ack")
     def cli_configuration_mirror_acknowledge(
