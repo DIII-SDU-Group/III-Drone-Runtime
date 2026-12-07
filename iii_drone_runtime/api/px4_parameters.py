@@ -29,6 +29,8 @@ from iii_drone_contracts.px4_parameters import (
     BASELINE_DIRECTORY,
     CHECKED_PROFILES,
     BaselineError,
+    Px4ParameterReading,
+    Px4ParameterValue,
     describe,
     load_baseline,
     mismatches,
@@ -175,6 +177,33 @@ class Px4ParameterBaseline:
 
     def rejection_reason(self) -> str | None:
         return self.state()["rejection"]
+
+    def read(self, names: list[str] | None = None) -> dict[str, Any]:
+        """The flight controller's parameter values; nothing is written. Never raises.
+
+        With ``names`` those parameters, otherwise every parameter PX4 lists.
+        ``iii px4 param-baseline --adopt`` takes them into the baseline files
+        of the ground computer's workspace.
+        """
+
+        reading = Px4ParameterReading(
+            profile=self.profile, applicable=self.applicable, read=False, complete=names is None
+        )
+        try:
+            values = (
+                self.adapter.run_blocking(lambda adapter: adapter.read_all_parameters())
+                if names is None
+                else self._read(list(names))
+            )
+        except Exception as exc:
+            reading.detail = f"the PX4 MAVLink link is not usable: {exc}"
+            return reading.model_dump()
+        reading.read = True
+        reading.parameters = [
+            Px4ParameterValue.of(name, value) for name, value in values.items() if value is not None
+        ]
+        reading.missing = [name for name, value in values.items() if value is None]
+        return reading.model_dump()
 
     def applying(self) -> bool:
         """A baseline is being written (a flight controller reboot waits)."""

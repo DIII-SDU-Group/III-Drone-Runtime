@@ -38,6 +38,8 @@ from .events import RuntimeEventLog
 
 
 _DEFAULT_CONNECTION_TIMEOUT_SECONDS = 12.0
+# PX4 sends its whole parameter list (about 1200) on request.
+_ALL_PARAMETERS_TIMEOUT_SECONDS = 60.0
 PX4_LINK_GRPC_HOST = "127.0.0.1"
 PX4_LINK_GRPC_PORT = 50051
 PX4_LINK_GRPC_PORT_ENVIRONMENT = "III_PX4_LINK_GRPC_PORT"
@@ -330,6 +332,14 @@ class PersistentPx4CommandAdapter:
                 except Exception:
                     continue
             values[name] = value
+        return values
+
+    async def read_all_parameters(self) -> dict[str, int | float]:
+        """Every parameter PX4 lists, typed as PX4 stores it; nothing is written."""
+        param = self._require_connected().param
+        every = await asyncio.wait_for(param.get_all_params(), timeout=_ALL_PARAMETERS_TIMEOUT_SECONDS)
+        values: dict[str, int | float] = {item.name: int(item.value) for item in every.int_params}
+        values.update({item.name: float(item.value) for item in every.float_params})
         return values
 
     async def stored_mission_items(self) -> int:

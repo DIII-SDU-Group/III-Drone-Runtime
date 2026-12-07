@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import functools
 import logging
 from pathlib import Path
+import re
 import threading
 import uuid
 
@@ -27,6 +28,7 @@ from fastapi import (
     Depends,
     FastAPI,
     HTTPException,
+    Query,
     Request,
     WebSocket,
     WebSocketDisconnect,
@@ -193,6 +195,10 @@ from .supervision_health import SupervisionHealthCache
 from .system_adapter import RuntimeSystemAdapter
 from ..ros_lifecycle import RuntimeRosExecutor
 from ..async_runtime import run_blocking_refresh_periodically
+from iii_drone_contracts.px4_parameters import Px4ParameterReading
+
+# A PX4 parameter name: up to 16 letters, digits and underscores.
+_PX4_PARAMETER_NAME = re.compile(r"[A-Za-z0-9_]{1,16}")
 
 # The preflight items that are evidence for a mission capability
 # (mission specification required_capabilities).
@@ -2589,6 +2595,26 @@ def create_app(
         """Compare the flight controller's parameters with the profile's baseline."""
 
         return runtime_px4_baseline.state()
+
+    @app.get("/cli/px4/parameters", response_model=Px4ParameterReading)
+    def cli_px4_parameters(name: list[str] | None = Query(default=None)) -> dict:
+        """Read the flight controller's parameters; nothing is written to it.
+
+        ``?name=A&name=B`` reads those parameters (``missing`` lists the ones
+        PX4 did not return); without a name, every parameter PX4 lists.
+        ``iii px4 param-baseline --adopt`` takes the values into the baseline
+        files of the ground computer's workspace. ``read`` is False, with
+        ``detail``, when the PX4 link cannot be used.
+        """
+
+        if name:
+            invalid = [item for item in name if not _PX4_PARAMETER_NAME.fullmatch(item)]
+            if invalid:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"invalid PX4 parameter names: {', '.join(invalid[:5])}",
+                )
+        return runtime_px4_baseline.read(list(dict.fromkeys(name)) if name else None)
 
     @app.post("/cli/px4/parameter-baseline/apply")
     def cli_px4_parameter_baseline_apply() -> dict:
