@@ -21,6 +21,8 @@ LIVE_STATE_LOGGER = logging.getLogger("iii_drone_runtime.live_state")
 CONFIGURATION_REFRESH_SECONDS = 2.0
 # The preflight's recording storage item needs this much free space.
 CRITICAL_FREE_SPACE_BYTES = 1 << 30
+# ``iii flight-data pull --px4-log``: the selectors the system daemon resolves.
+PX4_LOG_SELECTOR_KINDS = ("latest", "latest_flown", "id", "time")
 
 
 from fastapi import (
@@ -2587,27 +2589,45 @@ def create_app(
     def cli_flight_data_px4_download(body: dict = Body(default_factory=dict)) -> dict:
         """Ask the system daemon to download PX4 logs still on PX4 (``iii flight-data pull``).
 
-        Body: ``{"flights": [<flight id>, ...]}`` or ``{"all": true}``. The
-        daemon answers at once (``{"ok": true, "result": {"request": ...}}``)
-        and refuses unless the aircraft is disarmed and landed and III's PX4
-        arming check can hold it on the ground; ``/cli/flight-data/status``
-        (``px4_log.request``) follows the download.
+        Body: ``{"flights": [<flight id>, ...]}`` or ``{"all": true}``, and
+        ``"px4_logs": [<selector>, ...]`` to name PX4 logs, also of no flight
+        (``iii flight-data pull --px4-log``: ``{"kind": "latest"}``,
+        ``{"kind": "latest_flown"}``, ``{"kind": "id", "id": n}``,
+        ``{"kind": "time", "time": "<ISO UTC>", "tolerance_seconds": s}``;
+        the daemon checks them), or ``{"list": true}`` to only list PX4's logs
+        (``iii flight-data px4-logs``). The daemon answers at once (``{"ok":
+        true, "result": {"request": ...}}``) and refuses unless the aircraft
+        is disarmed and landed and, for a download, III's PX4 arming check can
+        hold it on the ground; ``/cli/flight-data/status`` (``px4_log.request``)
+        follows the request.
         """
 
-        flights = body.get("flights") if isinstance(body, dict) else None
+        body = body if isinstance(body, dict) else {}
+        flights = body.get("flights")
         if flights is not None and not (isinstance(flights, list) and all(isinstance(f, str) and valid_flight_id(f) for f in flights)):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="flights must be a list of flight ids")
+        px4_logs = body.get("px4_logs")
+        if px4_logs is not None and not (
+            isinstance(px4_logs, list) and len(px4_logs) <= 16
+            and all(isinstance(item, dict) and item.get("kind") in PX4_LOG_SELECTOR_KINDS for item in px4_logs)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="px4_logs must be a list of at most 16 selectors with kind latest, latest_flown, id or time",
+            )
+        list_logs = bool(body.get("list"))
         reply = runtime_flight_data.request_px4_download(
-            list(flights or []), all_flights=bool(body.get("all")) if isinstance(body, dict) else False
+            list(flights or []), all_flights=bool(body.get("all")), px4_logs=list(px4_logs or []) or None,
+            list_logs=list_logs,
         )
         event_log.record_command_decision(
-            command_id="flight_data.px4_download",
+            command_id="flight_data.px4_list" if list_logs else "flight_data.px4_download",
             request_id=f"cli-{uuid.uuid4()}",
             accepted=bool(reply.get("ok")),
             reason=None if reply.get("ok") else str(reply.get("error")),
             source=EventSource.RUNTIME,
             client_label="remote-cli",
-            mutating=True,
+            mutating=not list_logs,
         )
         return reply
 

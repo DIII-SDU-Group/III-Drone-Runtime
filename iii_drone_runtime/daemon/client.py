@@ -223,13 +223,26 @@ class DaemonClient:
             return result["flight_data"]
         return result
 
-    def flight_data_px4_download(self, flights: list[str], all_flights: bool = False) -> dict:
+    def flight_data_px4_download(
+        self,
+        flights: list[str],
+        all_flights: bool = False,
+        *,
+        px4_logs: list | None = None,
+        list_logs: bool = False,
+    ) -> dict:
         """Ask the daemon to download these flights' PX4 logs still on PX4.
 
+        ``px4_logs`` also names PX4 logs (selectors: latest, latest_flown, id,
+        time), also logs of no flight; ``list_logs`` only lists PX4's logs.
         Answered at once with the daemon's reply as-is: ``{"ok": true,
         "result": {"request": {...}}}`` or ``{"ok": false, "code", "error"}``.
         """
         request = {"command": "flight_data_px4_download", "flights": list(flights), "all": bool(all_flights)}
+        if px4_logs:
+            request["px4_logs"] = list(px4_logs)
+        if list_logs:
+            request["list"] = True
         try:
             return {"ok": True, "result": self._request(request, timeout_sec=5.0)}
         except DaemonCommandRefused as exc:

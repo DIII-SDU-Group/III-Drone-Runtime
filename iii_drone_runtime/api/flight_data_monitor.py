@@ -257,20 +257,37 @@ class FlightDataMonitor:
             flights=flights,
         )
 
-    def request_px4_download(self, flights: list[str], *, all_flights: bool = False) -> dict[str, Any]:
-        """Ask the daemon to download these flights' PX4 logs still on PX4 (answered at once)."""
+    def request_px4_download(
+        self,
+        flights: list[str],
+        *,
+        all_flights: bool = False,
+        px4_logs: list[Any] | None = None,
+        list_logs: bool = False,
+    ) -> dict[str, Any]:
+        """Ask the daemon to download these flights' PX4 logs still on PX4 (answered at once).
+
+        ``px4_logs`` also names PX4 logs (also of no flight); ``list_logs``
+        only lists PX4's logs into the request.
+        """
         requester = self._requester
         if requester is None:
             return {"ok": False, "code": "PX4_LOG_DOWNLOAD_REFUSED",
                     "error": "the system daemon client cannot request PX4 log downloads"}
+        options: dict[str, Any] = {}
+        if px4_logs:
+            options["px4_logs"] = list(px4_logs)
+        if list_logs:
+            options["list_logs"] = True
         try:
-            reply = requester(list(flights), all_flights)
+            reply = requester(list(flights), all_flights, **options)
         except Exception as exc:
             return {"ok": False, "code": "PX4_LOG_DOWNLOAD_REFUSED", "error": f"the system daemon did not answer: {exc}"}
         if not isinstance(reply, dict):
             return {"ok": False, "error": "the system daemon's reply is not an object"}
         if reply.get("ok") is False:
-            self._emit("px4_logs", f"PX4 log download refused: {reply.get('error')}", "warning", {})
+            what = "PX4 log listing" if list_logs else "PX4 log download"
+            self._emit("px4_logs", f"{what} refused: {reply.get('error')}", "warning", {})
         else:
             self.refresh()
         return reply
@@ -351,7 +368,7 @@ def _changes(before: FlightDataStatus, after: FlightDataStatus) -> list[tuple[st
         pulled = new_log.last_pulled or {}
         file = pulled.get("file") or "PX4 log"
         flight = pulled.get("flight_id")
-        where = f" into flight {flight}" if flight else ""
+        where = f" into flight {flight}" if flight else (" into px4-only (no flight)" if pulled.get("px4_only") else "")
         out.append(("px4_logs", f"PX4 log {file} pulled{where}", "info", dict(pulled)))
     if old_log.blocking and not new_log.blocking:
         out.append(("px4_logs", "PX4 log download ended: arming is allowed again", "info", {"file": old_log.file}))

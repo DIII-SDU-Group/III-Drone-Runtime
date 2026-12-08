@@ -168,3 +168,45 @@ def test_px4_reboot_requests_and_refusals_come_back_as_replies(tmp_path, monkeyp
         server.shutdown()
         server.server_close()
         thread.join(timeout=1.0)
+
+
+class _Px4DownloadHandler(socketserver.StreamRequestHandler):
+    requests: list = []
+
+    def handle(self):
+        request = json.loads(self.rfile.readline().decode("utf-8"))
+        request.pop("daemon_timeout_sec", None)
+        type(self).requests.append(request)
+        if request.get("px4_logs"):
+            response = {"ok": False, "code": "PX4_LOG_ARMING_CHECK_NOT_RUNNING", "error": "boot and start III"}
+        else:
+            response = {"ok": True, "result": {"request": {"id": "1", "kind": "list" if request.get("list") else
+                                                           "download", "state": "queued"}}}
+        self.wfile.write((json.dumps(response) + "\n").encode("utf-8"))
+
+
+def test_a_px4_log_request_names_logs_or_only_lists(tmp_path, monkeypatch):
+    socket_path = tmp_path / "daemon.sock"
+    monkeypatch.setenv("III_SYSTEM_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("III_SYSTEM_DAEMON_SOCKET", str(socket_path))
+    _Px4DownloadHandler.requests = []
+    server = socketserver.ThreadingUnixStreamServer(str(socket_path), _Px4DownloadHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = DaemonClient()
+        listed = client.flight_data_px4_download([], list_logs=True)
+        assert listed["ok"] is True and listed["result"]["request"]["kind"] == "list"
+        refused = client.flight_data_px4_download([], px4_logs=[{"kind": "latest_flown"}])
+        assert refused == {"ok": False, "code": "PX4_LOG_ARMING_CHECK_NOT_RUNNING", "error": "boot and start III"}
+        client.flight_data_px4_download(["2026-12-02_14-02-10Z"])
+        assert _Px4DownloadHandler.requests == [
+            {"command": "flight_data_px4_download", "flights": [], "all": False, "list": True},
+            {"command": "flight_data_px4_download", "flights": [], "all": False,
+             "px4_logs": [{"kind": "latest_flown"}]},
+            {"command": "flight_data_px4_download", "flights": ["2026-12-02_14-02-10Z"], "all": False},
+        ]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=1.0)

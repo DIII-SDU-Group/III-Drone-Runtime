@@ -316,3 +316,35 @@ def test_cli_flight_data_px4_download_forwards_to_the_daemon():
     assert client.post("/cli/flight-data/px4-download", json={"all": True}).json()["ok"] is True
     assert calls == [(["2026-12-02_14-02-10Z"], False), ([], True)]
     assert client.post("/cli/flight-data/px4-download", json={"flights": ["../etc"]}).status_code == 400
+
+
+def test_cli_flight_data_px4_download_names_px4_logs_or_only_lists():
+    monitor = flight_data_monitor(reader=DaemonFlightData(daemon_flight_data(profile="real")))
+    calls = []
+
+    def requester(flights, all_flights, **options):
+        calls.append((flights, all_flights, options))
+        if options.get("px4_logs") == [{"kind": "latest"}]:
+            return {"ok": False, "code": "PX4_LOG_ARMING_CHECK_NOT_RUNNING",
+                    "error": "III's PX4 arming check has not answered PX4 since the system daemon started"}
+        return {"ok": True, "result": {"request": {"id": "1", "flights": flights, "state": "queued"}}}
+
+    monitor._requester = requester
+    client = TestClient(
+        create_app(
+            RuntimeApiSettings(runtime_id="test-runtime", runtime_name="Test Runtime", profile="real"),
+            flight_data_monitor=monitor,
+        )
+    )
+    selectors = [{"kind": "latest_flown"}, {"kind": "id", "id": 12},
+                 {"kind": "time", "time": "2026-12-04T14:06:04Z", "tolerance_seconds": 60}]
+    assert client.post("/cli/flight-data/px4-download", json={"px4_logs": selectors}).json()["ok"] is True
+    assert client.post("/cli/flight-data/px4-download", json={"list": True}).json()["ok"] is True
+    refused = client.post("/cli/flight-data/px4-download", json={"px4_logs": [{"kind": "latest"}]}).json()
+    assert refused["code"] == "PX4_LOG_ARMING_CHECK_NOT_RUNNING"
+    assert calls == [([], False, {"px4_logs": selectors}), ([], False, {"list_logs": True}),
+                     ([], False, {"px4_logs": [{"kind": "latest"}]})]
+    for bad in ({"px4_logs": "latest"}, {"px4_logs": [{"kind": "oldest"}]}, {"px4_logs": ["latest"]},
+                {"px4_logs": [{"kind": "latest"}] * 17}):
+        assert client.post("/cli/flight-data/px4-download", json=bad).status_code == 400
+    assert len(calls) == 3

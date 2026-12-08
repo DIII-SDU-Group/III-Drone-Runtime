@@ -261,6 +261,16 @@ def test_a_download_request_goes_to_the_daemon():
     assert monitor.request_px4_download([])["ok"] is False
 
 
+def test_a_request_naming_px4_logs_or_only_listing_goes_to_the_daemon():
+    calls = []
+    monitor = flight_data_monitor(daemon_flight_data())
+    monitor._requester = lambda flights, all_flights, **options: calls.append((flights, all_flights, options)) or {
+        "ok": True, "result": {"request": {"id": "1", "flights": flights, "state": "queued"}}}
+    assert monitor.request_px4_download([], px4_logs=[{"kind": "latest_flown"}])["ok"] is True
+    assert monitor.request_px4_download([], list_logs=True)["ok"] is True
+    assert calls == [([], False, {"px4_logs": [{"kind": "latest_flown"}]}), ([], False, {"list_logs": True})]
+
+
 def test_the_daemons_recording_and_link_changes_are_events():
     monitor, reader, events = _watch()
     reader.status["recording"] = {**reader.status["recording"], "error": "ros2 bag record exited"}
