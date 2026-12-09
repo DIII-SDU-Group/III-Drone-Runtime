@@ -145,7 +145,7 @@ class DaemonClient:
             return False
         try:
             self._request({"command": "ping"}, timeout_sec=2.0)
-        except Exception:
+        except Exception:  # silent: a status read never fails; the fallback stands in
             return False
         return True
 

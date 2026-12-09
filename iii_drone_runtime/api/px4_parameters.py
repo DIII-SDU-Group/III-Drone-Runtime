@@ -53,7 +53,7 @@ def default_baseline_directory() -> Path:
 def _stack_domain() -> int | None:
     try:
         return int(os.environ["ROS_DOMAIN_ID"])
-    except (KeyError, ValueError):
+    except (KeyError, ValueError):  # silent: not a valid value; the fallback stands in
         return None
 
 

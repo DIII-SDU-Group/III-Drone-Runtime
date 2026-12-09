@@ -67,7 +67,7 @@ class ExternalVisionMonitor:
             from diagnostic_msgs.msg import DiagnosticStatus
             from px4_msgs.msg import EstimatorStatusFlags
             from rclpy.qos import qos_profile_sensor_data
-        except Exception:
+        except Exception:  # silent: not installed in this environment; the fallback stands in
             return []
         return [
             create_sampled_subscription(
@@ -290,7 +290,7 @@ def _level(value: Any) -> int | None:
         return value[0] if value else None
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return None
 
 
@@ -299,7 +299,7 @@ def _float_value(value: str | None) -> float | None:
         return None
     try:
         number = float(value)
-    except ValueError:
+    except ValueError:  # silent: not a valid value; the fallback stands in
         return None
     return number if math.isfinite(number) else None
 

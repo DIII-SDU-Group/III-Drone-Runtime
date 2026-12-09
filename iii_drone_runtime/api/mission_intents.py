@@ -228,7 +228,7 @@ def _onboard_intent_sequence(mission: Any, service_name: str) -> int:
         if getattr(intent, "service_name", "") == service_name:
             try:
                 return int(getattr(intent, "sequence_id", 0))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
                 return 0
     return 0
 

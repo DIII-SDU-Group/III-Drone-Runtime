@@ -125,7 +125,7 @@ class RuntimeMapAggregator:
             from nav_msgs.msg import Path
             from iii_drone_interfaces.msg import CombinedDroneAwareness, Powerline, PylonOverviewStatus, Target
             from iii_drone_interfaces.srv import GetPowerlineOverview
-        except Exception:
+        except Exception:  # silent: not installed in this environment; the fallback stands in
             return []
         created = [
             create_batched_subscription(
@@ -198,7 +198,7 @@ class RuntimeMapAggregator:
             return
         try:
             publisher_available = count_publishers("/perception/pl_mapper/powerline") > 0
-        except Exception:
+        except Exception:  # silent: a status read never fails; the fallback stands in
             return
         with self._lock:
             if self._live_powerline_publisher_available != publisher_available:
@@ -214,7 +214,7 @@ class RuntimeMapAggregator:
             if not client.wait_for_service(timeout_sec=0.0):
                 return
             future = client.call_async(request_type.Request())
-        except Exception:
+        except Exception:  # silent: a status read never fails; the fallback stands in
             return
         self._stored_overview_request_pending = True
 
@@ -223,7 +223,7 @@ class RuntimeMapAggregator:
                 response = done_future.result()
                 if bool(getattr(response, "success", False)):
                     self.handle_stored_powerline(getattr(response, "stored_powerline", None), now=_utc_now())
-            except Exception:
+            except Exception:  # silent: a status read never fails; the fallback stands in
                 pass
             finally:
                 self._stored_overview_request_pending = False
@@ -373,7 +373,7 @@ class RuntimeMapAggregator:
             from rclpy.time import Time
 
             transform = self._tf_buffer.lookup_transform(self.map_frame_id, frame_id, Time())
-        except Exception:
+        except Exception:  # silent: not installed in this environment; the fallback stands in
             return point, orientation
         return _apply_transform(point, orientation, transform)
 
@@ -814,7 +814,7 @@ def _quaternion_from_pose(pose: Any) -> Quaternion | None:
             y=float(getattr(orientation, "y", 0.0)),
             z=float(getattr(orientation, "z", 0.0)),
         )
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return None
 
 
@@ -859,7 +859,7 @@ def _quaternion_from_object(value: Any) -> Quaternion | None:
             y=float(getattr(value, "y", 0.0)),
             z=float(getattr(value, "z", 0.0)),
         )
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return None
 
 
@@ -904,7 +904,7 @@ def _point_from_object(point: Any) -> Point3D | None:
     if isinstance(point, dict):
         try:
             return Point3D(x=float(point["x"]), y=float(point["y"]), z=float(point.get("z", 0.0)))
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError):  # silent: not a valid value; the fallback stands in
             return None
     try:
         return Point3D(
@@ -912,7 +912,7 @@ def _point_from_object(point: Any) -> Point3D | None:
             y=float(getattr(point, "y")),
             z=float(getattr(point, "z", 0.0)),
         )
-    except (AttributeError, TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return None
 
 

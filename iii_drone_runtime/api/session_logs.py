@@ -37,13 +37,13 @@ def prune_sessions(sessions: Path, *, keep: int = KEEP_SESSIONS, keep_bytes: int
     """Delete the oldest session directories beyond ``keep`` or ``keep_bytes``."""
     try:
         entries = [entry for entry in sessions.iterdir() if entry.is_dir() and not entry.is_symlink()]
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         return []
 
     def modified(entry: Path) -> float:
         try:
             return entry.stat().st_mtime
-        except OSError:
+        except OSError:  # silent: absent or unreadable; the fallback stands in
             return 0.0
 
     def size(entry: Path) -> int:
@@ -64,12 +64,12 @@ def prune_sessions(sessions: Path, *, keep: int = KEEP_SESSIONS, keep_bytes: int
         for item in entry.iterdir():
             try:
                 item.unlink()
-            except OSError:
+            except OSError:  # silent: teardown or cleanup, best effort
                 pass
         try:
             entry.rmdir()
             removed.append(entry.name)
-        except OSError:
+        except OSError:  # silent: teardown or cleanup, best effort
             pass
     return removed
 
@@ -124,7 +124,7 @@ class RuntimeSessionLogs:
         try:
             if path.stat().st_size >= self.max_file_bytes:
                 path.replace(self.session_root / f"{source}.1.jsonl")
-        except OSError:
+        except OSError:  # silent: absent or unreadable; the fallback stands in
             pass
         with path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")

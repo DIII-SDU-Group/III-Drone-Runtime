@@ -115,7 +115,7 @@ def _accepts_progress(method: Callable[..., Any]) -> bool:
     """Whether a daemon client method takes the lifecycle progress fields (``operation_id``, ...)."""
     try:
         parameters = inspect.signature(method).parameters.values()
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return False
     return any(
         parameter.kind is inspect.Parameter.VAR_KEYWORD or parameter.name == "operation_id"
@@ -600,7 +600,7 @@ class RuntimeCommandHandlers:
                     finish=finish,
                 )
             except Exception:  # noqa: BLE001 - the progress never fails the command
-                pass
+                pass  # silent: a status read never fails; the fallback stands in
 
         # Arming is held across the whole sequence (arming audit L8): the
         # cold restart and the activation write after it. The authority

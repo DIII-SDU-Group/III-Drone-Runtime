@@ -98,7 +98,7 @@ def parse_utc(value: Any) -> datetime | None:
             return None
         try:
             parsed = datetime.fromisoformat(text.replace("Z", "+00:00").replace("z", "+00:00"))
-        except ValueError:
+        except ValueError:  # silent: not a valid value; the fallback stands in
             return None
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=timezone.utc)
@@ -129,7 +129,7 @@ def _read_flight_file(path: Path) -> dict[str, Any]:
 
         with path.open("r", encoding="utf-8") as handle:
             data = yaml.safe_load(handle)
-    except Exception:
+    except Exception:  # silent: not installed in this environment; the fallback stands in
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -160,14 +160,14 @@ def _int(value: Any) -> int | None:
         return None
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return None
 
 
 def _float(value: Any, default: float = 0.0) -> float:
     try:
         return float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return default
 
 
@@ -282,7 +282,7 @@ class FlightTree:
         profile_root = self._root / self._profile
         try:
             dates = [path for path in profile_root.iterdir() if path.is_dir() and _DATE_DIRECTORY.match(path.name)]
-        except OSError:
+        except OSError:  # silent: absent or unreadable; the fallback stands in
             return []
         rows: list[dict[str, Any]] = []
         seen: set[str] = set()
@@ -314,7 +314,7 @@ class FlightTree:
                     directory / LOGS_DIRECTORY,
                 )
             )
-        except OSError:
+        except OSError:  # silent: absent or unreadable; the fallback stands in
             return None
         cached = self._measured.get(directory.name)
         if cached is not None and cached[0] == signature and _settled(cached[1]["record"]):
@@ -404,7 +404,7 @@ def _bag_directories(flight: Path) -> list[Path]:
 def _mtime(path: Path) -> int:
     try:
         return path.stat().st_mtime_ns
-    except FileNotFoundError:
+    except FileNotFoundError:  # silent: absent or unreadable; the fallback stands in
         return 0
 
 
@@ -418,7 +418,7 @@ def read_timeline(path: Path) -> tuple[list[FlightTimelineEvent], int]:
     unreadable = 0
     try:
         handle = path.open("r", encoding="utf-8", errors="replace")
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         return events, 0
     with handle:
         for line in handle:

@@ -167,7 +167,7 @@ def _default_advertise_host(bind_host: str, advertise_host: str | None) -> str:
         routed = str(probe.getsockname()[0])
         if not ipaddress.ip_address(routed).is_loopback:
             return routed
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         pass
     finally:
         probe.close()
@@ -175,7 +175,7 @@ def _default_advertise_host(bind_host: str, advertise_host: str | None) -> str:
         resolved = socket.gethostbyname(socket.gethostname())
         if not ipaddress.ip_address(resolved).is_loopback:
             return resolved
-    except (OSError, ValueError):
+    except (OSError, ValueError):  # silent: absent or unreadable; the fallback stands in
         pass
     raise RuntimeError(
         "cannot advertise a wildcard-bound runtime API without a routable IPv4 address"
@@ -190,5 +190,5 @@ def _default_server_name() -> str:
 def _inet_addresses(host: str) -> list[bytes]:
     try:
         return [socket.inet_aton(host)]
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         return []

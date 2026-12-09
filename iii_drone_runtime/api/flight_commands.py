@@ -439,7 +439,7 @@ class FlightCommandGate:
             try:
                 reasons.extend(self.other_arming_holds_provider())
             except Exception:  # the reasons never fail the permission
-                pass
+                pass  # silent: a status read never fails; the fallback stands in
         return reasons
 
     def _takeoff_reasons(self) -> list[str]:
@@ -808,7 +808,7 @@ class HoldInterruptionReconciler:
             return
         try:
             payload = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
+        except (FileNotFoundError, json.JSONDecodeError, OSError):  # silent: absent or unreadable; the fallback stands in
             return
         owners = payload.get("owners") if isinstance(payload, dict) else None
         if not isinstance(owners, dict):
@@ -1091,7 +1091,7 @@ def _mission_mode(mission: Any, mode_key: str | None) -> Any | None:
 def _drone_location_label(value: Any) -> str:
     try:
         numeric = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return "unknown"
     return {
         0: "unknown",
@@ -1104,14 +1104,14 @@ def _drone_location_label(value: Any) -> str:
 def _optional_int(value: Any) -> int | None:
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return None
 
 
 def _optional_float(value: Any) -> float | None:
     try:
         return float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return None
 
 
@@ -1133,7 +1133,7 @@ def _external_mode_selectability_reason(vehicle: Any, *, mode_id: int, label: st
 def _px4_input_qos():
     try:
         from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
-    except ImportError:
+    except ImportError:  # silent: not installed in this environment; the fallback stands in
         return 10
     return QoSProfile(
         history=HistoryPolicy.KEEP_LAST,

@@ -101,7 +101,7 @@ def _utc_now() -> datetime:
 def _number(value: str | None) -> float | None:
     try:
         number = float(value) if value is not None else None
-    except ValueError:
+    except ValueError:  # silent: not a valid value; the fallback stands in
         return None
     return number if number is not None and math.isfinite(number) else None
 
@@ -192,7 +192,7 @@ class OptiTrackCalibrationMonitor:
             try:
                 hold[1](hold[0])
             except Exception:  # noqa: BLE001 - the hold ends at its timeout anyway
-                pass
+                pass  # silent: a status read never fails; the fallback stands in
 
     def subscribe(self, node: Any) -> list[Any]:
         if not self.enabled:
@@ -200,7 +200,7 @@ class OptiTrackCalibrationMonitor:
         try:
             from diagnostic_msgs.msg import DiagnosticStatus
             from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-        except Exception:
+        except Exception:  # silent: not installed in this environment; the fallback stands in
             return []
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         return [

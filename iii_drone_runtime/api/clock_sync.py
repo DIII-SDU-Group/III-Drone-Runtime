@@ -58,7 +58,7 @@ def parse_chronyc_tracking(
     leap_status = fields[13]
     try:
         offset = float(fields[4])
-    except ValueError:
+    except ValueError:  # silent: not a valid value; the fallback stands in
         return ClockSyncState(
             applicable=True,
             settled=False,

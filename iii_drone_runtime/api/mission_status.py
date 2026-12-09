@@ -50,7 +50,7 @@ class MissionStatusCache:
         try:
             return list(provider(capabilities))
         except Exception:  # the status never fails on the explanation
-            return []
+            return []  # silent: the status stands without the explanation
 
     def subscribe(self, node):
         try:
@@ -78,7 +78,7 @@ class MissionStatusCache:
                 continue
             try:
                 return int(getattr(mode, "mode_id"))
-            except (AttributeError, TypeError, ValueError):
+            except (AttributeError, TypeError, ValueError):  # silent: not a valid value; the fallback stands in
                 return None
         return None
 
@@ -472,5 +472,5 @@ def _optional_float(value, field: str) -> float | None:
         return None
     try:
         return float(getattr(value, field))
-    except (AttributeError, TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return None
