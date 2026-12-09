@@ -1,8 +1,9 @@
 """External-vision (motion-capture) positioning health for the opti_track profile.
 
 In the OptiTrack lab PX4 positions from external vision: the pose relay
-publishes the motion-capture pose on ``/fmu/in/vehicle_visual_odometry`` and
-reports its own health; PX4's estimator flags tell whether it fuses that
+publishes the motion-capture pose on ``/fmu/in/vehicle_visual_odometry``, but
+only with a valid body-alignment calibration, and reports its own health and
+whether it is calibrated and forwarding; PX4's estimator flags tell whether it fuses that
 position, height and yaw; and the relay sets the EKF global origin once per
 boot. No GPS fix ever exists indoors, so these replace the GPS evidence of the
 field profile.
@@ -104,6 +105,9 @@ class ExternalVisionMonitor:
             "stale": _bool_value(values.get("stale")),
             "origin_sent": _bool_value(values.get("origin_sent")),
             "rigid_body_id": values.get("rigid_body_id") or None,
+            "calibrated": _bool_value(values.get("calibrated")),
+            "forwarding": _bool_value(values.get("forwarding")),
+            "calibration_message": values.get("calibration_message") or None,
         }
         with self._lock:
             self._relay = relay
@@ -196,6 +200,9 @@ class ExternalVisionMonitor:
             lab_stamp_age_ms=relay.get("lab_stamp_age_ms"),
             origin_sent=relay.get("origin_sent"),
             rigid_body_id=relay.get("rigid_body_id"),
+            relay_calibrated=relay.get("calibrated"),
+            relay_forwarding=relay.get("forwarding"),
+            relay_calibration_message=relay.get("calibration_message"),
             ev_pos_fused=ev_pos,
             ev_hgt_fused=ev_hgt,
             ev_yaw_fused=ev_yaw,
