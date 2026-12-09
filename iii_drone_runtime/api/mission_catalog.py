@@ -247,11 +247,15 @@ class MissionCatalogCommandHandlers:
         status_provider: Callable[[], Any],
         selection_gate: MissionCatalogSelectionGate,
         event_log: RuntimeEventLog,
+        capability_reasons: Callable[[str], list[str]] | None = None,
     ):
         self.service = service
         self.status_provider = status_provider
         self.selection_gate = selection_gate
         self.event_log = event_log
+        # Why the entities of a capability a refusal names are down
+        # (SupervisionHealthCache.capability_reasons_in).
+        self.capability_reasons = capability_reasons
 
     def register(self, registry: DispatchRegistry) -> None:
         for command_id in sorted(CATALOG_READ_COMMANDS):
@@ -343,12 +347,26 @@ class MissionCatalogCommandHandlers:
                 raise RuntimeError("mission selection is not maintenance-safe: " + "; ".join(reasons))
             use_default = bool(request.parameters.get("default", False))
             catalog_id = "" if use_default else _catalog_id(request.parameters)
-            result = self.service.select(catalog_id=catalog_id, use_default=use_default)
+            try:
+                result = self.service.select(catalog_id=catalog_id, use_default=use_default)
+            except RuntimeError as exc:
+                raise RuntimeError(self._with_supervision_reasons(str(exc))) from exc
             _validate_selection_evidence(result)
             if result.get("warning"):
                 result["message"] = f"{result['message']} WARNING: {result['warning']}"
             return result
         raise RuntimeError(f"unsupported mission catalog command: {request.command_id}")
+
+    def _with_supervision_reasons(self, refusal: str) -> str:
+        """The executor's refusal ("needs perception, which is not active (...)") with
+        supervision's reason for each entity of that capability that is down."""
+        if self.capability_reasons is None:
+            return refusal
+        try:
+            reasons = list(self.capability_reasons(refusal))
+        except Exception:  # the refusal never fails on the explanation
+            return refusal
+        return refusal + ("; supervision: " + "; ".join(reasons) if reasons else "")
 
     def _reject(self, request: CommandRequest, reason: str, *, mutating: bool) -> ActionStartResponse:
         self.event_log.record_command_decision(
@@ -409,12 +427,14 @@ def register_mission_catalog_command_handlers(
     status_provider: Callable[[], Any],
     selection_gate: MissionCatalogSelectionGate,
     event_log: RuntimeEventLog,
+    capability_reasons: Callable[[str], list[str]] | None = None,
 ) -> MissionCatalogCommandHandlers:
     handlers = MissionCatalogCommandHandlers(
         service=service,
         status_provider=status_provider,
         selection_gate=selection_gate,
         event_log=event_log,
+        capability_reasons=capability_reasons,
     )
     handlers.register(registry)
     return handlers

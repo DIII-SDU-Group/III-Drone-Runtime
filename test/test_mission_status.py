@@ -645,3 +645,30 @@ def test_a_mission_needing_no_capability_is_not_gated_on_them():
 
     assert state.latest["activation_rejections"] == []
     assert state.latest["activation_allowed"] is True
+
+
+def test_a_missing_capability_rejection_names_supervisions_reason():
+    from iii_drone_runtime.api.supervision_health import SupervisionHealthCache
+
+    health = SupervisionHealthCache()
+    health.handle_message(SimpleNamespace(subsystems=[
+        SimpleNamespace(subsystem_id="cable_camera", ready=False,
+                        reason="failed: exited with rc 1; automatic recovery gave up after 5 of 5 attempts"),
+        SimpleNamespace(subsystem_id="mmwave", ready=True, reason=""),
+    ]))
+    reason = "mission inspection-production needs perception, which is not active (cable_camera_manager: inactive)"
+    cache = MissionStatusCache(capability_reasons=health.capability_reasons)
+    cache.set_system_running(True)
+    cache.handle_message(_ready_status(
+        required_capabilities=["perception"], missing_capabilities=["perception"], capability_reason=reason,
+    ))
+
+    assert cache.state().latest["activation_rejections"] == [
+        reason + "; supervision: cable_camera: failed: exited with rc 1; automatic recovery gave up after 5 of 5 "
+        "attempts"
+    ]
+
+    # Recovered: readiness returns by itself (the executor's capability monitor).
+    cache.handle_message(_ready_status(required_capabilities=["perception"], missing_capabilities=[],
+                                       capability_reason=""))
+    assert cache.state().latest["activation_allowed"] is True

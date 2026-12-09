@@ -311,3 +311,43 @@ def test_unreadable_catalog_fails_closed_and_is_retried_only_after_a_while():
     now[0] = 31.0
     assert policy.allows_disarmed_activation(_selected(), "ot_cycle_takeoff") is True
     assert service.reads == 2
+
+
+def _health_with_a_recovering_camera():
+    from iii_drone_runtime.api.supervision_health import SupervisionHealthCache
+
+    cache = SupervisionHealthCache()
+    cache.handle_message(SimpleNamespace(
+        subsystems=[
+            SimpleNamespace(subsystem_id="cable_camera", ready=False, reason=(
+                "recovering: topic /sensor/cable_camera/image_raw silent 3.4 s (limit 2 s), pid 9 alive; "
+                "automatic recovery attempt 2 of 5 in 4 s")),
+            SimpleNamespace(subsystem_id="hough_transformer", ready=True, reason=""),
+            SimpleNamespace(subsystem_id="charger_gripper", ready=False, reason="process is not alive"),
+        ],
+    ))
+    return cache
+
+
+def test_a_selection_refused_for_a_capability_names_supervisions_reason():
+    # 2026-12-08: selection was refused while the camera was silently down.
+    handlers, service, events = _handlers(profile="sim")
+    refusal = ("mission inspection-production needs perception, which is not active "
+               "(cable_camera_manager: inactive); see `iii system status`")
+
+    def refuse(*, catalog_id, use_default):
+        raise RuntimeError(refusal)
+
+    service.select = refuse
+    handlers.capability_reasons = _health_with_a_recovering_camera().capability_reasons_in
+
+    response = handlers.handle(_request(CommandId.MISSION_CATALOG_SELECT.value, {"catalog_id": "inspection-production"}))
+
+    assert response.accepted is False
+    assert response.message == (
+        refusal + "; supervision: cable_camera: recovering: topic /sensor/cable_camera/image_raw silent 3.4 s "
+        "(limit 2 s), pid 9 alive; automatic recovery attempt 2 of 5 in 4 s"
+    )
+    # Only the capability the refusal names: the gripper (payload) is not in it.
+    assert "charger_gripper" not in response.message
+    assert response.message in events.recent()[-1].message

@@ -23,8 +23,12 @@ class MissionStatusCache:
         topic: str = MISSION_STATUS_TOPIC,
         stale_after: timedelta = timedelta(seconds=2),
         clock: Callable[[], datetime] | None = None,
+        capability_reasons: Callable[[list[str]], list[str]] | None = None,
     ):
         self.topic = topic
+        # Why the entities of missing capabilities are down, from the
+        # supervision health (SupervisionHealthCache.capability_reasons).
+        self._capability_reasons = capability_reasons
         self.stale_after = stale_after
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._latest_message = None
@@ -35,6 +39,18 @@ class MissionStatusCache:
 
     def set_system_running(self, running: bool) -> None:
         self._system_running = running
+
+    def set_capability_reasons(self, provider: Callable[[list[str]], list[str]] | None) -> None:
+        self._capability_reasons = provider
+
+    def _supervision_reasons(self, capabilities: list[str]) -> list[str]:
+        provider = getattr(self, "_capability_reasons", None)
+        if provider is None:
+            return []
+        try:
+            return list(provider(capabilities))
+        except Exception:  # the status never fails on the explanation
+            return []
 
     def subscribe(self, node):
         try:
@@ -137,10 +153,16 @@ class MissionStatusCache:
         # so the GUI start is refused here with the same reason.
         missing_capabilities = list(getattr(message, "missing_capabilities", []) or [])
         if missing_capabilities:
-            activation_rejections.append(
+            reason = (
                 getattr(message, "capability_reason", "")
                 or "the selected mission needs " + ", ".join(missing_capabilities) + ", which is not active"
             )
+            # The true reason from supervision: which entity is down and
+            # whether it is being recovered (2026-12-08: the camera).
+            supervision = self._supervision_reasons(missing_capabilities)
+            if supervision:
+                reason += "; supervision: " + "; ".join(supervision)
+            activation_rejections.append(reason)
         if not specification.catalog_ready:
             activation_rejections.append("installed mission catalog is not ready")
         if specification.catalog_ready and (not specification.catalog_hash or not specification.entry_hash):
