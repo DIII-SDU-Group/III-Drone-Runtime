@@ -338,6 +338,56 @@ def test_mission_status_exposes_catalog_identity_override_and_load_failure():
     assert "installed mission catalog is not ready" in state.latest["activation_rejections"]
 
 
+def test_mission_status_reports_the_persisted_selection_and_its_last_refusal():
+    cache = MissionStatusCache()
+    cache.set_system_running(True)
+    cache.handle_message(
+        _ready_status(
+            selection_source="fallback",
+            selection_note="the stored mission selection field-hover changed since it was selected",
+            selection_persisted=True,
+            selection_store="/home/iii/.local/state/iii/mission/selection.json",
+            last_selection_refusal="mission selection refused: PX4 reports the vehicle armed",
+            last_selection_refusal_stamp=SimpleNamespace(sec=1_765_281_600, nanosec=0),
+        )
+    )
+    specification = cache.state().specification
+    assert specification.selection_source == "fallback"
+    assert specification.selection_note.startswith("the stored mission selection field-hover")
+    assert specification.selection_persisted is True
+    assert specification.last_selection_refusal.endswith("vehicle armed")
+    assert specification.last_selection_refusal_at.year == 2025
+    assert cache.state().latest["selection_source"] == "fallback"
+
+
+def test_mission_status_says_why_the_last_mission_ended():
+    cache = MissionStatusCache()
+    cache.handle_message(
+        _ready_status(
+            exit_reason="operator mode change",
+            exit_px4_nav_state=4,
+            exit_stamp=SimpleNamespace(sec=1_765_281_600, nanosec=0),
+        )
+    )
+    latest = cache.state().latest
+    assert latest["exit_reason"] == "operator mode change"
+    assert latest["exit_at"].startswith("2025-12-09T")
+
+    cache.handle_message(_ready_status(exit_reason="", exit_stamp=SimpleNamespace(sec=0, nanosec=0)))
+    assert cache.state().latest["exit_reason"] is None
+    assert cache.state().latest["exit_at"] is None
+
+
+def test_mission_status_of_an_older_executor_reports_an_unknown_selection():
+    cache = MissionStatusCache()
+    cache.handle_message(_ready_status())
+    specification = cache.state().specification
+    assert specification.selection_source == "unknown"
+    assert specification.selection_persisted is None
+    assert specification.last_selection_refusal is None
+    assert specification.last_selection_refusal_at is None
+
+
 def test_registry_exposes_all_inspection_modes_with_live_ids_and_tree_state():
     cache = MissionStatusCache()
     cache.set_system_running(True)

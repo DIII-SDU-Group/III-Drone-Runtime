@@ -159,7 +159,20 @@ class MissionStatusCache:
             "catalog_hash": getattr(message, "catalog_hash", ""),
             "default_catalog_id": getattr(message, "default_catalog_id", ""),
             "temporary_override": getattr(message, "temporary_override", False),
+            "selection_source": specification.selection_source,
+            "selection_note": specification.selection_note,
+            "last_selection_refusal": specification.last_selection_refusal,
             "mission_active": getattr(message, "mission_active", False),
+            # The last Mission Exit: PX4 took command away from the mission
+            # (operator mode change, stick override or failsafe); the GUI
+            # shows why a mission ended.
+            "exit_reason": str(getattr(message, "exit_reason", "")) or None,
+            "exit_at": (
+                stamp.isoformat()
+                if (stamp := _stamp_datetime(getattr(message, "exit_stamp", None))) is not None
+                and str(getattr(message, "exit_reason", ""))
+                else None
+            ),
             "mission_state_label": getattr(message, "mission_state_label", "unknown"),
             "required_modes": list(getattr(message, "required_modes", [])),
             "registered_modes": list(getattr(message, "registered_modes", [])),
@@ -277,6 +290,18 @@ class MissionStatusCache:
             experimental_warning=str(getattr(message, "experimental_warning", "")) or None,
             catalog_ready=bool(getattr(message, "catalog_ready", False)),
             load_error=str(getattr(message, "catalog_error", "")) or None,
+            # The selection is drone state, persisted on the vehicle.
+            selection_source=_selection_source(getattr(message, "selection_source", "")),
+            selection_note=str(getattr(message, "selection_note", "")) or None,
+            selection_persisted=(
+                bool(message.selection_persisted) if hasattr(message, "selection_persisted") else None
+            ),
+            last_selection_refusal=str(getattr(message, "last_selection_refusal", "")) or None,
+            last_selection_refusal_at=(
+                _stamp_datetime(getattr(message, "last_selection_refusal_stamp", None))
+                if str(getattr(message, "last_selection_refusal", ""))
+                else None
+            ),
         )
 
     def _is_stale(self) -> bool:
@@ -394,8 +419,19 @@ def reconcile_mission_activity(
     return state
 
 
+_SELECTION_SOURCES = {"default", "selected", "restored", "fallback"}
+
+
+def _selection_source(value) -> str:
+    text = str(value or "")
+    return text if text in _SELECTION_SOURCES else "unknown"
+
+
 def _message_timestamp(message) -> datetime | None:
-    stamp = getattr(message, "stamp", None)
+    return _stamp_datetime(getattr(message, "stamp", None))
+
+
+def _stamp_datetime(stamp) -> datetime | None:
     if stamp is None:
         return None
     seconds = int(getattr(stamp, "sec", 0))
