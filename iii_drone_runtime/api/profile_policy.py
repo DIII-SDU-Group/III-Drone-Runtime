@@ -68,6 +68,7 @@ FLIGHT_BASICS_COMMANDS = frozenset(
         CommandId.RUNTIME_LIST_SERVICES.value,
         CommandId.OPTI_TRACK_CALIBRATION_START.value,
         CommandId.OPTI_TRACK_CALIBRATION_CANCEL.value,
+        CommandId.OPTI_TRACK_CALIBRATION_IMPORT.value,
         CommandId.FLIGHT_DATA_STATUS.value,
         CommandId.FLIGHT_DATA_LIST.value,
     }

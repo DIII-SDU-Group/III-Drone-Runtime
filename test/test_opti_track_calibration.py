@@ -3,17 +3,19 @@ from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
-from iii_drone_contracts import CommandId, ConfigurationApplyResponse, ParameterApplyResult
+from iii_drone_contracts import CommandId
 from iii_drone_runtime.api.app import RuntimeApiSettings, create_app
 from iii_drone_runtime.api.external_vision import ExternalVisionMonitor
 from iii_drone_runtime.api.opti_track_calibration import (
     CALIBRATION_CANCEL_SERVICE,
     CALIBRATION_HOLD_REASON,
     CALIBRATION_HOLD_TIMEOUT_S,
+    CALIBRATION_RELOAD_SERVICE,
     CALIBRATION_START_SERVICE,
-    ConfigurationAlignmentPersister,
+    FileAlignmentPersister,
     OptiTrackCalibrationMonitor,
 )
+from iii_drone_runtime.opti_track_calibration_file import load_calibration, read_calibration
 from iii_drone_runtime.api.safety import RuntimeMutationGate, VehicleSafetyState
 
 from arming_fakes import arming_holds as fake_arming_holds
@@ -50,8 +52,8 @@ class _Persister:
         self.calls = []
         self.outcome = outcome
 
-    def persist(self, roll_deg, pitch_deg, yaw_deg):
-        self.calls.append((roll_deg, pitch_deg, yaw_deg))
+    def persist(self, status):
+        self.calls.append((status["result_roll_deg"], status["result_pitch_deg"], status["result_yaw_deg"]))
         return self.outcome
 
 
@@ -112,6 +114,35 @@ def test_a_successful_session_is_persisted_once():
     assert persister.calls[-1] == (0.0, 0.0, 90.0)
 
 
+def test_a_session_the_relay_already_loaded_from_the_file_is_never_saved_again():
+    # The Runtime API restarted after saving it: the relay's latched status
+    # still says succeeded, but also that the file holds this session.
+    persister = _Persister()
+    monitor = _monitor(persister)
+    monitor.handle_status_message(_status(
+        "succeeded", result_saved="true", calibration_file="/cal/calibration.yaml", calibrated="true",
+    ))
+    assert persister.calls == []
+    state = monitor.state()
+    assert state.persisted is True
+    assert state.persist_message == "saved to /cal/calibration.yaml"
+
+
+def test_the_relay_calibration_values_are_parsed():
+    monitor = _monitor()
+    monitor.handle_status_message(_status(
+        "idle", rigid_body_id="10", calibration_file="/cal/calibration.yaml", calibrated="false",
+        calibration_message="no calibration file at /cal/calibration.yaml", applied_yaw_deg="nan",
+    ))
+    state = monitor.state()
+    assert state.rigid_body_id == 10
+    assert state.calibration_file == "/cal/calibration.yaml"
+    assert state.calibrated is False
+    assert state.calibration_message == "no calibration file at /cal/calibration.yaml"
+    assert state.applied_yaw_deg is None
+    assert monitor.relay_status()["rigid_body_id"] == 10
+
+
 def test_a_failed_save_is_reported_and_failed_sessions_are_not_saved():
     persister = _Persister((False, "the alignment was not saved: vehicle is armed"))
     monitor = _monitor(persister)
@@ -141,58 +172,92 @@ def test_disabled_outside_opti_track():
     assert monitor.state() is None
 
 
-class _Controller:
-    def __init__(self, ok=True):
-        self.requests = []
-        self.ok = ok
-
-    def manifest(self):
-        parameter = lambda name: SimpleNamespace(node_id="/opti_track/pose_relay", name=f"/opti_track/pose_relay/{name}")
-        group = SimpleNamespace(parameters=[
-            parameter("rigid_body_id"),
-            parameter("body_alignment_roll_deg"),
-            parameter("body_alignment_pitch_deg"),
-            parameter("body_alignment_yaw_deg"),
-        ])
-        return SimpleNamespace(nodes=[SimpleNamespace(groups=[group])])
-
-    def apply(self, request):
-        self.requests.append(request)
-        return ConfigurationApplyResponse(
-            ok=self.ok,
-            results=[
-                ParameterApplyResult(node_id=edit.node_id, name=edit.name, success=self.ok,
-                                     message=None if self.ok else "vehicle is armed")
-                for edit in request.edits
-            ],
-        )
+def _succeeded(path, **values):
+    return {
+        "state": "succeeded",
+        "session_id": "calibration-4-400",
+        "rigid_body_id": 10,
+        "calibration_file": str(path),
+        "result_roll_deg": 1.23456,
+        "result_pitch_deg": -0.5,
+        "result_yaw_deg": 89.75,
+        "residual_deg": 1.4,
+        "uncertainty_deg": 0.26,
+        "lag_ms": 10.0,
+        **values,
+    }
 
 
-def test_the_persister_writes_all_three_parameters_in_one_transaction():
-    controller = _Controller()
-    persister = ConfigurationAlignmentPersister(controller_provider=lambda: controller)
+class _ReloadingRelay:
+    def __init__(self, path, answer=None):
+        self.path = path
+        self.calls = []
+        self.answer = answer
 
-    ok, message = persister.persist(1.23456, -0.5, 89.75)
+    def call(self, service):
+        self.calls.append(service)
+        if self.answer is not None:
+            return self.answer
+        load = load_calibration(self.path, 10)
+        return load.calibrated, "forwarding with yaw 89.75 deg" if load.calibrated else f"not calibrated: {load.reason}"
 
+
+def test_the_persister_writes_the_calibration_file_and_has_the_relay_reload_it(tmp_path):
+    path = tmp_path / "opti_track" / "calibration.yaml"
+    relay = _ReloadingRelay(path)
+    persister = FileAlignmentPersister(service=relay, environment={"CONFIG_BASE_DIR": str(tmp_path)})
+
+    ok, message = persister.persist(_succeeded(path))
+
+    assert ok is True, message
+    assert message == f"saved to {path}; the relay is forwarding with yaw 89.75 deg"
+    assert relay.calls == [CALIBRATION_RELOAD_SERVICE]
+    stored = read_calibration(path)
+    assert (stored.rigid_body_id, stored.roll_deg, stored.pitch_deg, stored.yaw_deg) == (10, 1.23456, -0.5, 89.75)
+    assert stored.source == "calibration"
+    assert stored.session_id == "calibration-4-400"
+    assert (stored.residual_deg, stored.uncertainty_deg, stored.delay_ms) == (1.4, 0.26, 10.0)
+    assert stored.calibrated_at is not None
+
+    # A second calibration keeps the first as the backup.
+    ok, _ = persister.persist(_succeeded(path, session_id="calibration-5-500", result_yaw_deg=90.5))
     assert ok is True
-    assert "next start" in message
-    (request,) = controller.requests
-    assert [(edit.name.rsplit("/", 1)[-1], edit.value) for edit in request.edits] == [
-        ("body_alignment_roll_deg", 1.235),
-        ("body_alignment_pitch_deg", -0.5),
-        ("body_alignment_yaw_deg", 89.75),
-    ]
-    assert all(isinstance(edit.value, float) for edit in request.edits)
-    assert request.operator_id == "opti-track-calibration"
+    assert read_calibration(path).yaw_deg == 90.5
+    assert read_calibration(path.with_name("calibration.yaml.bak")).yaw_deg == 89.75
 
 
-def test_the_persister_reports_a_refused_apply_and_missing_parameters():
-    ok, message = ConfigurationAlignmentPersister(controller_provider=lambda: _Controller(ok=False)).persist(0, 0, 90)
-    assert ok is False and "vehicle is armed" in message
+def test_the_persister_reports_a_relay_that_does_not_take_the_file(tmp_path):
+    path = tmp_path / "opti_track" / "calibration.yaml"
+    persister = FileAlignmentPersister(
+        service=_ReloadingRelay(path, answer=(False, "the vehicle is armed; the relay keeps its calibration")),
+        environment={"CONFIG_BASE_DIR": str(tmp_path)},
+    )
+    ok, message = persister.persist(_succeeded(path))
+    assert ok is True  # saved; the relay reads it on its next start or reload
+    assert "the relay did not take it: the vehicle is armed" in message
 
-    empty = SimpleNamespace(manifest=lambda: SimpleNamespace(nodes=[]))
-    ok, message = ConfigurationAlignmentPersister(controller_provider=lambda: empty).persist(0, 0, 90)
-    assert ok is False and "deploy the configuration" in message
+
+def test_the_persister_writes_only_the_file_and_rigid_body_the_relay_reads(tmp_path):
+    path = tmp_path / "opti_track" / "calibration.yaml"
+    relay = _ReloadingRelay(path)
+    persister = FileAlignmentPersister(service=relay, environment={"CONFIG_BASE_DIR": str(tmp_path / "other")})
+    ok, message = persister.persist(_succeeded(path))
+    assert ok is False
+    assert f"the pose relay reads {path}, but the runtime would write" in message
+
+    persister = FileAlignmentPersister(
+        service=relay,
+        environment={"CONFIG_BASE_DIR": str(tmp_path), "III_OPTI_TRACK_RIGID_BODY_ID": "11"},
+    )
+    ok, message = persister.persist(_succeeded(path))
+    assert ok is False
+    assert "runs rigid body 10, but this host is provisioned for rigid body 11" in message
+
+    persister = FileAlignmentPersister(service=relay, environment={"CONFIG_BASE_DIR": str(tmp_path)})
+    ok, message = persister.persist(_succeeded(path, calibration_file=None))
+    assert ok is False and "has not reported its calibration file" in message
+    assert not path.exists()
+    assert relay.calls == []
 
 
 class _Relay:
@@ -293,7 +358,7 @@ def test_the_hold_ends_when_the_result_is_persisted_or_the_session_fails():
     persisted = []
 
     class Persister:
-        def persist(self, roll, pitch, yaw):
+        def persist(self, status):
             # Still held while the result is written.
             persisted.append(dict(holds.wanted()))
             return True, "saved"
@@ -329,3 +394,138 @@ def test_a_hung_calibration_hold_ends_at_its_timeout():
     holds.fake_clock.now += CALIBRATION_HOLD_TIMEOUT_S
     holds.send_due()
     assert HOLD not in holds.wanted()
+
+
+# --- The one-time import of the retired managed-parameter calibration ---------------
+
+from iii_drone_runtime.api.opti_track_calibration import (  # noqa: E402
+    find_legacy_calibration,
+    import_legacy_calibration,
+)
+
+LEGACY = {
+    "/opti_track/pose_relay/rigid_body_id": 10,
+    "/opti_track/pose_relay/body_alignment_roll_deg": 1.1,
+    "/opti_track/pose_relay/body_alignment_pitch_deg": -0.2,
+    "/opti_track/pose_relay/body_alignment_yaw_deg": 88.47,
+}
+
+
+def _living_set(base, values):
+    path = base / "iii_drone" / "parameter_sets" / "opti_track" / "tracked" / "default.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["/**:", "  ros__parameters:", "    /mission/manual_stick_input_threshold: 0.1"]
+    lines += [f"    {name}: {value}" for name, value in values.items()]
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+def _shadow(base, values, *, manifest="a" * 64, active=True):
+    import json
+
+    path = base / "iii_drone" / "shadows" / "opti_track" / manifest / "tracked" / "default.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "set_reference": "tracked/default.yaml",
+        "entries": {
+            name: {"value": value, "restorable": active, "active_at_retirement": active}
+            for name, value in values.items()
+        },
+    }))
+    return path
+
+
+def _relay_status(base, rigid_body_id=10):
+    return {"rigid_body_id": rigid_body_id, "calibration_file": str(base / "opti_track" / "calibration.yaml")}
+
+
+def _import(base, relay=None, **status):
+    return import_legacy_calibration(
+        relay_status={**_relay_status(base), **status},
+        service=relay,
+        environment={"CONFIG_BASE_DIR": str(base)},
+    )
+
+
+def test_a_non_zero_legacy_calibration_is_imported_once_from_the_living_set(tmp_path):
+    source = _living_set(tmp_path, LEGACY)
+    path = tmp_path / "opti_track" / "calibration.yaml"
+    relay = _ReloadingRelay(path)
+
+    imported, message, details = _import(tmp_path, relay)
+
+    assert imported is True, message
+    assert f"from {source} into {path}" in message
+    assert "the relay is forwarding" in message
+    assert relay.calls == [CALIBRATION_RELOAD_SERVICE]
+    stored = read_calibration(path)
+    assert (stored.rigid_body_id, stored.roll_deg, stored.pitch_deg, stored.yaw_deg) == (10, 1.1, -0.2, 88.47)
+    assert stored.source == "legacy-import"
+    assert stored.imported_from == str(source)
+    assert stored.imported_at is not None and stored.calibrated_at is None
+    assert details["legacy_rigid_body_id"] == 10
+
+    # Never repeated: a calibration file exists now, and an import never replaces one.
+    before = path.read_bytes()
+    again, message, _ = _import(tmp_path, relay)
+    assert again is False
+    assert f"a calibration file already exists at {path}" in message
+    assert path.read_bytes() == before
+    assert relay.calls == [CALIBRATION_RELOAD_SERVICE]
+
+
+def test_the_retired_values_are_found_in_the_reconciliation_shadow(tmp_path):
+    # Reconciliation removed the keys from the set and kept them in a shadow.
+    _living_set(tmp_path, {})
+    _shadow(tmp_path, {**LEGACY, "/opti_track/pose_relay/body_alignment_yaw_deg": 0.0}, manifest="b" * 64,
+            active=False)
+    newest = _shadow(tmp_path, LEGACY)
+
+    legacy = find_legacy_calibration({"CONFIG_BASE_DIR": str(tmp_path)})
+    assert legacy is not None
+    assert (legacy.yaw_deg, legacy.rigid_body_id, legacy.source) == (88.47, 10, str(newest))
+
+    imported, message, _ = _import(tmp_path)
+    assert imported is True, message
+    assert "the relay reads it on its next start" in message  # no relay service given
+
+
+def test_a_zero_legacy_alignment_means_calibration_needed(tmp_path):
+    _living_set(tmp_path, {**LEGACY, "/opti_track/pose_relay/body_alignment_roll_deg": 0.0,
+                           "/opti_track/pose_relay/body_alignment_pitch_deg": 0.0,
+                           "/opti_track/pose_relay/body_alignment_yaw_deg": 0.0})
+    imported, message, _ = _import(tmp_path)
+    assert imported is False
+    assert "is zero, so the aircraft was never calibrated; calibration needed" in message
+    assert not (tmp_path / "opti_track" / "calibration.yaml").exists()
+
+
+def test_nothing_to_import_or_another_rigid_body_is_refused(tmp_path):
+    imported, message, _ = _import(tmp_path)
+    assert imported is False and "holds no body alignment" in message
+
+    _living_set(tmp_path, {**LEGACY, "/opti_track/pose_relay/rigid_body_id": 7})
+    imported, message, _ = _import(tmp_path)
+    assert imported is False
+    assert "belongs to rigid body 7, the relay runs rigid body 10" in message
+
+    imported, message, _ = import_legacy_calibration(
+        relay_status=None, service=None, environment={"CONFIG_BASE_DIR": str(tmp_path)}
+    )
+    assert imported is False and "has not reported its calibration file" in message
+    assert not (tmp_path / "opti_track" / "calibration.yaml").exists()
+
+
+def test_the_import_command_is_opti_track_only_and_needs_the_relay(tmp_path):
+    relay = _Relay()
+    response = _start(_client("real", relay), CommandId.OPTI_TRACK_CALIBRATION_IMPORT.value)
+    assert response["rejection"]["code"] == "profile_restricted"
+
+    armed = _start(_client("opti_track", relay, armed=True), CommandId.OPTI_TRACK_CALIBRATION_IMPORT.value)
+    assert armed["rejection"]["code"] == "forbidden"
+
+    response = _start(_client("opti_track", relay), CommandId.OPTI_TRACK_CALIBRATION_IMPORT.value, "/cli/commands")
+    assert response["accepted"] is False
+    assert response["rejection"]["code"] == "conflict"
+    assert "has not reported its calibration file" in response["message"]
+    assert relay.calls == []

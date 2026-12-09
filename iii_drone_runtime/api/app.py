@@ -148,7 +148,7 @@ from .operation_commands import register_custom_operation_command_handlers
 from .opti_track_calibration import (
     CALIBRATION_PROFILES,
     CalibrationServiceAdapter,
-    ConfigurationAlignmentPersister,
+    FileAlignmentPersister,
     OptiTrackCalibrationMonitor,
     RosCalibrationServiceAdapter,
     register_opti_track_calibration_command_handlers,
@@ -565,12 +565,16 @@ def create_app(
         enabled=runtime_settings.px4_command_transport_enabled,
     )
     runtime_px4_ros_state = px4_ros_state or RosPx4StateCache()
-    # Bound late: the configuration controller is built further down.
+    # The pose relay's calibration services; the ROS node is bound late (the
+    # executor is built further down).
+    runtime_opti_track_calibration_service = opti_track_calibration_service or RosCalibrationServiceAdapter(
+        node_provider=lambda: runtime_ros_executor.node
+    )
+    # A successful calibration is saved to the relay's calibration file (host
+    # state, not a managed parameter), and the relay reloads it.
     runtime_opti_track_calibration = OptiTrackCalibrationMonitor(
         enabled=runtime_settings.profile in CALIBRATION_PROFILES,
-        persister=ConfigurationAlignmentPersister(
-            controller_provider=lambda: runtime_configuration
-        ),
+        persister=FileAlignmentPersister(service=runtime_opti_track_calibration_service),
         event_log=event_log,
     )
     runtime_external_vision = ExternalVisionMonitor(
@@ -1648,10 +1652,7 @@ def create_app(
         )
         register_opti_track_calibration_command_handlers(
             dispatcher,
-            service=opti_track_calibration_service
-            or RosCalibrationServiceAdapter(
-                node_provider=lambda: runtime_ros_executor.node
-            ),
+            service=runtime_opti_track_calibration_service,
             monitor=runtime_opti_track_calibration,
             event_log=event_log,
             profile=runtime_settings.profile,

@@ -103,9 +103,23 @@ profile`. `/identity` and the system domain advertise the profile's
 `ProfileCapabilities` so ground control can hide unavailable controls.
 
 Indoors PX4 positions from external vision. The runtime samples the pose
-relay's health (`/opti_track/pose_relay/health`) and PX4's estimator fusion
-flags at 2 Hz and reports them, with the EKF global origin, as the vehicle's
-`external_vision` block. The mission activation preflight there requires local
+relay's health (`/opti_track/pose_relay/health`: whether it is calibrated and
+forwards) and PX4's estimator fusion flags at 2 Hz and reports them, with the
+EKF global origin, as the vehicle's `external_vision` block.
+
+The relay forwards only with a body-alignment calibration from its
+calibration file (`iii_drone_runtime/opti_track_calibration_file.py`:
+`$CONFIG_BASE_DIR/opti_track/calibration.yaml`, a flat YAML file, written
+atomically with the previous valid file kept as `.bak`). The runtime is its
+only writer: when a calibration session succeeds
+(`opti_track.calibration.start`) it saves the result with the session's
+quality and delay and has the relay reload it
+(`/opti_track/pose_relay/calibration/reload`), writing only the file and rigid
+body the relay itself reports. `opti_track.calibration.import` is the
+one-time migration of a calibration the retired
+`/opti_track/pose_relay/body_alignment_*` parameters of the `opti_track`
+living set held (in the set, or in its reconciliation shadow): refused while a
+calibration file exists, for a zero alignment and for another rigid body. The mission activation preflight there requires local
 position, the EKF origin, external-vision fusion of position, height and yaw,
 and a healthy pose relay instead of GPS, overview, powerline, pylon, start
 geometry and payload evidence.
