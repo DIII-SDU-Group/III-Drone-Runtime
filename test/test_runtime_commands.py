@@ -238,9 +238,11 @@ def test_runtime_mutating_commands_are_not_vehicle_gated_by_default():
     ).json()
 
     assert response["accepted"] is True
+    # The daemon's operation is named after the request (lifecycle progress).
     assert (
         "shutdown",
-        {"select_nodes": [], "include_dependencies": False},
+        {"select_nodes": [], "include_dependencies": False, "operation_id": "r-default-gate",
+         "source": "runtime-api"},
     ) in daemon.calls
 
 
@@ -340,10 +342,10 @@ def test_system_start_runs_canonical_boot_start_and_reports_readiness_stages():
     ]
     assert result["stages"][-1]["status"] == "complete"
     assert ("boot", "real") in daemon.calls
-    assert (
-        "start",
-        {"activate": True, "select_nodes": [], "include_dependencies": False},
-    ) in daemon.calls
+    start = next(call for call in daemon.calls if call[0] == "start")
+    assert _without_progress(start[1]) == {"activate": True, "select_nodes": [], "include_dependencies": False}
+    # Boot and start are their own lifecycle operations, named after the request.
+    assert start[1]["operation_id"].endswith("-start")
     progress = [
         event
         for event in client.get("/events/recent", headers=headers).json()
@@ -405,7 +407,8 @@ def test_a_stack_start_never_confirms_pending_boot_values_nor_stops_the_stack(co
     ).json()
 
     assert response["accepted"] is True, response
-    assert ("start", {"activate": True, "select_nodes": [], "include_dependencies": False}) in daemon.calls
+    start = next(call for call in daemon.calls if call[0] == "start")
+    assert _without_progress(start[1]) == {"activate": True, "select_nodes": [], "include_dependencies": False}
     assert not any(call[0] == "stop" for call in daemon.calls)
     assert "configuration_boot_confirmation" not in json.dumps(response)
 
@@ -677,3 +680,8 @@ def test_a_failing_lifecycle_command_still_finishes():
     response = _handlers(_Failing(), listener).handle(_request("runtime.start"))
     assert response.accepted is False and response.message == "boom"
     assert listener.calls == [("started", "runtime.start"), ("finished", "runtime.start")]
+
+
+def _without_progress(arguments: dict) -> dict:
+    """A daemon call's arguments without its lifecycle progress fields (operation id, source, title)."""
+    return {key: value for key, value in arguments.items() if key not in ("operation_id", "source", "title", "hold_open")}

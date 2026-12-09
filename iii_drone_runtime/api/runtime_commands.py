@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import inspect
 from typing import Any, Protocol
 
 from iii_drone_contracts import (
@@ -60,6 +61,28 @@ class RuntimeLifecycleListener(Protocol):
     def command_started(self, command_id: str) -> dict[str, Any] | None: ...
 
     def command_finished(self, command_id: str) -> None: ...
+
+
+def _accepts_progress(method: Callable[..., Any]) -> bool:
+    """Whether a daemon client method takes the lifecycle progress fields (``operation_id``, ...)."""
+    try:
+        parameters = inspect.signature(method).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD or parameter.name == "operation_id"
+        for parameter in parameters
+    )
+
+
+def lifecycle_source(client_label: str | None) -> str:
+    """Who asked for a lifecycle operation, in the operation's progress."""
+    label = (client_label or "").lower()
+    if "cli" in label:
+        return "cli"
+    if "mcp" in label:
+        return "mcp"
+    return "gui" if label else "runtime-api"
 
 
 def runtime_command_permission(command_id: str) -> str:
@@ -157,7 +180,10 @@ class RuntimeCommandHandlers:
             if listener is not None:
                 notes = listener.command_started(request.command_id) or {}
             result = self._execute(
-                request.command_id, request.parameters, request_id=request.request_id
+                request.command_id,
+                request.parameters,
+                request_id=request.request_id,
+                source=lifecycle_source(request.client_label),
             )
         except DaemonCommandRefused as exc:
             # The daemon refuses boot, start, restart and shutdown while the
@@ -253,14 +279,31 @@ class RuntimeCommandHandlers:
             result={"permission": permission, "daemon": result, **notes},
         )
 
+    def _lifecycle(self, method_name: str, *args: Any, progress: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+        """A daemon lifecycle call, with its progress fields when the client takes them.
+
+        The operation id is the request id, so the reply, the GUI's state and
+        the CLI name the same operation.
+        """
+        method = getattr(self.daemon_client, method_name)
+        if progress and _accepts_progress(method):
+            kwargs.update({key: value for key, value in progress.items() if value is not None})
+        return method(*args, **kwargs)
+
     def _execute(
-        self, command_id: str, parameters: dict[str, Any], *, request_id: str
+        self,
+        command_id: str,
+        parameters: dict[str, Any],
+        *,
+        request_id: str,
+        source: str | None = None,
     ) -> Any:
+        progress = {"operation_id": request_id, "source": source}
         if command_id == CommandId.RUNTIME_BOOT.value:
-            return self.daemon_client.boot(parameters.get("profile", "sim"))
+            return self._lifecycle("boot", parameters.get("profile", "sim"), progress=progress)
         if command_id == CommandId.RUNTIME_SYSTEM_START.value:
             return self._system_start(
-                request_id=request_id, profile=str(parameters.get("profile", "sim"))
+                request_id=request_id, profile=str(parameters.get("profile", "sim")), source=source
             )
         if command_id == CommandId.RUNTIME_START.value:
             return self._start(
@@ -269,6 +312,7 @@ class RuntimeCommandHandlers:
                 include_dependencies=bool(
                     parameters.get("include_dependencies", False)
                 ),
+                progress=progress,
             )
         if command_id == CommandId.RUNTIME_STOP.value:
             stop_arguments: dict[str, Any] = {}
@@ -276,24 +320,30 @@ class RuntimeCommandHandlers:
             if isinstance(reason, str) and reason.strip():
                 # Why the system stopped: the daemon logs it.
                 stop_arguments["reason"] = reason.strip()
-            return self.daemon_client.stop(
+            return self._lifecycle(
+                "stop",
                 cleanup=parameters.get("cleanup", True),
                 select_nodes=parameters.get("select_nodes", []),
                 include_dependencies=parameters.get("include_dependencies", False),
+                progress=progress,
                 **stop_arguments,
             )
         if command_id == CommandId.RUNTIME_RESTART.value:
-            return self.daemon_client.restart(
+            return self._lifecycle(
+                "restart",
                 cold=parameters.get("cold", False),
                 select_nodes=parameters.get("select_nodes", []),
                 include_dependencies=parameters.get("include_dependencies", False),
+                progress=progress,
             )
         if command_id == CommandId.RUNTIME_PARAMETER_COLD_RESTART.value:
-            return self._parameter_cold_restart()
+            return self._parameter_cold_restart(progress=progress)
         if command_id == CommandId.RUNTIME_SHUTDOWN.value:
-            return self.daemon_client.shutdown(
+            return self._lifecycle(
+                "shutdown",
                 select_nodes=parameters.get("select_nodes", []),
                 include_dependencies=parameters.get("include_dependencies", False),
+                progress=progress,
             )
         if command_id == CommandId.RUNTIME_STATUS.value:
             status = self._read_status_snapshot()
@@ -314,11 +364,11 @@ class RuntimeCommandHandlers:
             services = status.get("services") or self.daemon_client.list_services()
             return {"services": services}
         if command_id == CommandId.RUNTIME_SERVICE_START.value:
-            return self.daemon_client.service_start(parameters["service_id"])
+            return self._lifecycle("service_start", parameters["service_id"], progress=progress)
         if command_id == CommandId.RUNTIME_SERVICE_STOP.value:
-            return self.daemon_client.service_stop(parameters["service_id"])
+            return self._lifecycle("service_stop", parameters["service_id"], progress=progress)
         if command_id == CommandId.RUNTIME_SERVICE_RESTART.value:
-            return self.daemon_client.service_restart(parameters["service_id"])
+            return self._lifecycle("service_restart", parameters["service_id"], progress=progress)
         raise ValueError(f"unsupported runtime command: {command_id}")
 
     def _read_status_snapshot(self) -> dict[str, Any]:
@@ -329,7 +379,7 @@ class RuntimeCommandHandlers:
             return runtime_status()
         return self.daemon_client.status()
 
-    def _system_start(self, *, request_id: str, profile: str) -> dict[str, Any]:
+    def _system_start(self, *, request_id: str, profile: str, source: str | None = None) -> dict[str, Any]:
         stages: list[dict[str, Any]] = []
 
         def record(
@@ -354,7 +404,12 @@ class RuntimeCommandHandlers:
         initial = self.daemon_client.status()
         record("status", "complete", "Read current supervised system state.", initial)
         if not initial.get("booted"):
-            boot = self.daemon_client.boot(profile)
+            boot = self._lifecycle(
+                "boot",
+                profile,
+                progress={"operation_id": f"{request_id}-boot", "source": source,
+                          "title": f"Start aircraft system: boot ({profile})"},
+            )
             record(
                 "boot",
                 "complete",
@@ -370,6 +425,8 @@ class RuntimeCommandHandlers:
                 activate=True,
                 select_nodes=[],
                 include_dependencies=False,
+                progress={"operation_id": f"{request_id}-start", "source": source,
+                          "title": "Start aircraft system: start"},
             )
             record(
                 "start",
@@ -417,6 +474,7 @@ class RuntimeCommandHandlers:
         activate: bool,
         select_nodes: list[str],
         include_dependencies: bool,
+        progress: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Start the stack, exactly as the local ``iii system start`` does.
 
@@ -426,13 +484,15 @@ class RuntimeCommandHandlers:
         The values stay pending until a cold restart of III
         (``runtime.parameter_cold_restart``), which confirms them.
         """
-        return self.daemon_client.start(
+        return self._lifecycle(
+            "start",
             activate=activate,
             select_nodes=select_nodes,
             include_dependencies=include_dependencies,
+            progress=progress,
         )
 
-    def _parameter_cold_restart(self) -> dict[str, Any]:
+    def _parameter_cold_restart(self, *, progress: dict[str, Any] | None = None) -> dict[str, Any]:
         """Restart III cold so every process reads the pending boot-only values.
 
         A boot-only value (``constant``: restart scope ``runtime``;
@@ -465,18 +525,46 @@ class RuntimeCommandHandlers:
         if not status.get("booted", True):
             raise RuntimeError("III is not booted")
 
-        restarted = self.daemon_client.restart(
+        # One operation in the progress (the GUI and the CLI): the daemon's
+        # cold restart, held open for this API's own last step.
+        held = bool(progress) and _accepts_progress(self.daemon_client.restart) and hasattr(
+            self.daemon_client, "lifecycle_progress_update"
+        )
+        restart_progress = (
+            {**(progress or {}), "title": "Apply pending constants", "hold_open": True} if held else None
+        )
+        operation_id = (restart_progress or {}).get("operation_id")
+
+        def confirm(state: str, detail: str, finish: dict[str, Any] | None = None) -> None:
+            if not held or not operation_id:
+                return
+            try:
+                self.daemon_client.lifecycle_progress_update(
+                    operation_id,
+                    steps=[{"key": "confirm", "label": "Confirm the pending constants", "phase": "Confirm",
+                            "state": state, "detail": detail}],
+                    finish=finish,
+                )
+            except Exception:  # noqa: BLE001 - the progress never fails the command
+                pass
+
+        restarted = self._lifecycle(
+            "restart",
             cold=True,
             select_nodes=[],
             include_dependencies=False,
+            progress=restart_progress,
         )
         if isinstance(restarted, dict) and restarted.get("success") is False:
             raise RuntimeError(
                 str(restarted.get("error") or "the cold restart of III did not complete")
             )
+        confirm("running", "reading the whole graph back")
         try:
             activated = self.configuration_controller.activate_pending_boot_parameters()
-        except Exception:
+        except Exception as exc:
+            confirm("failed", f"{exc}; stopping the stack",
+                    finish={"ok": False, "error": f"the constants could not be confirmed: {exc}"})
             self.daemon_client.stop(
                 cleanup=True,
                 select_nodes=[],
@@ -485,9 +573,13 @@ class RuntimeCommandHandlers:
             raise
         manifest = self.configuration_controller.manifest()
         if manifest.status.pending_restart:
+            confirm("failed", "boot parameters remain pending after the restart",
+                    finish={"ok": False, "error": "III restarted but boot parameters remain pending"})
             raise RuntimeError(
                 "III restarted but boot parameters remain pending"
             )
+        confirm("done", "the pending constants are in force",
+                finish={"ok": True, "result": "The pending constants are in force."})
         return {
             "success": True,
             "cold_restart": restarted,

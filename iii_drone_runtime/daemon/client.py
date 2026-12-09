@@ -31,6 +31,17 @@ class DaemonCommandRefused(RuntimeError):
         return details
 
 
+# A lifecycle request's progress fields (``lifecycle_progress`` in the daemon):
+# the client's own operation id, so it can follow the operation before the
+# daemon dequeues it, a title, who asked, and ``hold_open`` for an operation
+# whose client adds its own steps afterwards.
+PROGRESS_FIELDS = ("operation_id", "title", "source", "hold_open")
+
+
+def _progress_fields(progress: dict) -> dict:
+    return {key: value for key, value in progress.items() if key in PROGRESS_FIELDS and value not in (None, False, "")}
+
+
 class DaemonClient:
     """Client for the local daemon Unix-socket protocol.
 
@@ -155,17 +166,18 @@ class DaemonClient:
 
         raise RuntimeError("Timed out waiting for the system daemon to start.")
 
-    def boot(self, profile: str) -> dict:
+    def boot(self, profile: str, **progress) -> dict:
         self.ensure_running()
-        return self._request({"command": "boot", "profile": profile})
+        return self._request({"command": "boot", "profile": profile, **_progress_fields(progress)})
 
-    def start(self, *, activate: bool, select_nodes: list[str], include_dependencies: bool) -> dict:
+    def start(self, *, activate: bool, select_nodes: list[str], include_dependencies: bool, **progress) -> dict:
         return self._request(
             {
                 "command": "start",
                 "activate": activate,
                 "select_nodes": select_nodes,
                 "include_dependencies": include_dependencies,
+                **_progress_fields(progress),
             }
         )
 
@@ -176,12 +188,14 @@ class DaemonClient:
         select_nodes: list[str],
         include_dependencies: bool,
         reason: str | None = None,
+        **progress,
     ) -> dict:
         request = {
             "command": "stop",
             "cleanup": cleanup,
             "select_nodes": select_nodes,
             "include_dependencies": include_dependencies,
+            **_progress_fields(progress),
         }
         # Why the system stopped, for the daemon's own log; an older daemon
         # ignores the key.
@@ -189,24 +203,46 @@ class DaemonClient:
             request["reason"] = reason
         return self._request(request)
 
-    def restart(self, *, cold: bool, select_nodes: list[str], include_dependencies: bool) -> dict:
+    def restart(self, *, cold: bool, select_nodes: list[str], include_dependencies: bool, **progress) -> dict:
         return self._request(
             {
                 "command": "restart",
                 "cold": cold,
                 "select_nodes": select_nodes,
                 "include_dependencies": include_dependencies,
+                **_progress_fields(progress),
             }
         )
 
-    def shutdown(self, *, select_nodes: list[str], include_dependencies: bool) -> dict:
+    def shutdown(self, *, select_nodes: list[str], include_dependencies: bool, **progress) -> dict:
         return self._request(
             {
                 "command": "shutdown",
                 "select_nodes": select_nodes,
                 "include_dependencies": include_dependencies,
+                **_progress_fields(progress),
             }
         )
+
+    def lifecycle_progress(self, operation_id: str | None = None, *, since: int = 0, wait_sec: float = 0.0) -> dict:
+        """``{"operation", "events", "seq"}``: a lifecycle operation's steps (a bounded long poll).
+
+        ``operation_id`` None follows the running operation, else the latest
+        one, and waits for the next when the latest has ended.
+        """
+        request = {"command": "lifecycle_progress", "since": int(since), "wait_sec": float(wait_sec)}
+        if operation_id:
+            request["operation_id"] = operation_id
+        return self._request(request, timeout_sec=float(wait_sec) + 5.0)
+
+    def lifecycle_progress_update(
+        self, operation_id: str, *, steps: list[dict] | None = None, finish: dict | None = None
+    ) -> dict:
+        """Add a client's own steps to a held-open operation, and end it (``finish``)."""
+        request: dict = {"command": "lifecycle_progress_update", "operation_id": operation_id, "steps": steps or []}
+        if finish is not None:
+            request["finish"] = finish
+        return self._request(request, timeout_sec=5.0)
 
     def status(self) -> dict:
         return self._request({"command": "status"})
@@ -274,14 +310,14 @@ class DaemonClient:
     def list_services(self) -> list[str]:
         return self._request({"command": "list_services"})["services"]
 
-    def service_start(self, service_id: str) -> dict:
-        return self._request({"command": "service_start", "service_id": service_id})
+    def service_start(self, service_id: str, **progress) -> dict:
+        return self._request({"command": "service_start", "service_id": service_id, **_progress_fields(progress)})
 
-    def service_stop(self, service_id: str) -> dict:
-        return self._request({"command": "service_stop", "service_id": service_id})
+    def service_stop(self, service_id: str, **progress) -> dict:
+        return self._request({"command": "service_stop", "service_id": service_id, **_progress_fields(progress)})
 
-    def service_restart(self, service_id: str) -> dict:
-        return self._request({"command": "service_restart", "service_id": service_id})
+    def service_restart(self, service_id: str, **progress) -> dict:
+        return self._request({"command": "service_restart", "service_id": service_id, **_progress_fields(progress)})
 
     def log_dir(self, entity_id: str) -> str:
         return self._request({"command": "log_dir", "entity_id": entity_id})["log_dir"]

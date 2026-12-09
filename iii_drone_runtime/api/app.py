@@ -124,6 +124,7 @@ from .flight_data_monitor import (
     register_flight_data_command_handlers,
 )
 from .iii_state import IiiLifecycle
+from .lifecycle_progress import LifecycleProgressMonitor
 from .logs import LOGS, LogSession, LogSourceProvider, resolve_log_session
 from .map_state import RuntimeMapAggregator
 from .mission_status import MissionStatusCache, reconcile_mission_activity
@@ -458,6 +459,9 @@ def create_app(
         sink=runtime_session_logs.append if runtime_session_logs is not None else None
     )
     runtime_system = system_adapter or RuntimeSystemAdapter()
+    # The daemon's lifecycle operations, step by step, for the GUI (the system
+    # domain's lifecycle_operation) and the remote CLI; published below.
+    runtime_lifecycle_progress = LifecycleProgressMonitor(getattr(runtime_system, "daemon_client", None))
     runtime_clock = clock_monitor or ChronyClockMonitor(
         enabled=runtime_settings.profile in AIRCRAFT_PROFILES
     )
@@ -674,6 +678,7 @@ def create_app(
 
     def effective_system_state() -> SystemDomainState:
         state = supervised_system_state()
+        state.lifecycle_operation = runtime_lifecycle_progress.latest()
         state.capabilities = runtime_capabilities
         state.iii_state = runtime_lifecycle.state()
         session = system_log_session()
@@ -1512,6 +1517,26 @@ def create_app(
             )
         )
 
+    def publish_lifecycle_operation(operation) -> None:
+        """A new snapshot of the daemon's lifecycle operation: the GUI's system domain at once.
+
+        Only the operation changes: no daemon status read per step (the
+        once-a-second observation refreshes the rest).
+        """
+        current = runtime_state_bus.snapshot.system
+        if not isinstance(current, SystemDomainState):
+            return
+        state = current.model_copy(update={"lifecycle_operation": operation})
+        runtime_state_bus.snapshot.system = state
+        published_system["key"] = state.model_dump_json(exclude={"runtime_timestamp", "source_timestamp"})
+        _schedule_on_runtime_loop(
+            runtime_state_bus.send_patch(
+                OperatorStatePatch(domain=DomainName.SYSTEM, state=state)
+            )
+        )
+
+    runtime_lifecycle_progress.on_change = publish_lifecycle_operation
+
     published_flight_data: dict[str, object] = {"key": None}
 
     def publish_flight_data_state(*, force: bool = False) -> FlightDataDomainState:
@@ -1666,6 +1691,7 @@ def create_app(
     app.state.observe_iii_lifecycle = observe_iii_lifecycle
     app.state.iii_lifecycle = runtime_lifecycle
     app.state.flight_data = runtime_flight_data
+    app.state.lifecycle_progress = runtime_lifecycle_progress
 
     @app.exception_handler(ConfigurationServerUnavailable)
     async def configuration_server_unavailable(
@@ -1706,6 +1732,8 @@ def create_app(
         lifecycle_task["task"] = asyncio.create_task(
             run_blocking_refresh_periodically(observe_iii_lifecycle, interval_seconds=1.0)
         )
+        # Its own thread: a long poll of the daemon, a step at a time.
+        runtime_lifecycle_progress.start()
         # Its own task: an absent configuration server costs a service
         # discovery timeout, which must not delay the vehicle state.
         configuration_task["task"] = asyncio.create_task(
@@ -1735,6 +1763,7 @@ def create_app(
                         except asyncio.CancelledError:
                             pass
                 try:
+                    runtime_lifecycle_progress.stop()
                     runtime_ros_executor.stop()
                 finally:
                     if runtime_session_logs is not None:
@@ -2820,6 +2849,27 @@ def create_app(
             rejection=response.rejection,
             result=response.result,
         )
+
+    @app.get("/system/lifecycle")
+    def system_lifecycle(
+        session_metadata: SessionMetadata = Depends(require_browser_session),
+    ) -> dict:
+        """The daemon's running or latest lifecycle operation, step by step."""
+        del session_metadata
+        operation = runtime_lifecycle_progress.latest()
+        return {"operation": operation.model_dump(mode="json") if operation is not None else None}
+
+    @app.get("/cli/system/lifecycle")
+    def cli_system_lifecycle(
+        operation_id: str | None = None,
+        since: int = 0,
+        wait_sec: float = 0.0,
+    ) -> dict:
+        """The daemon's ``lifecycle_progress`` long poll (at most 25 s), for a remote CLI."""
+        try:
+            return runtime_lifecycle_progress.read(operation_id, since=since, wait_seconds=wait_sec)
+        except Exception as exc:  # noqa: BLE001 - the daemon is down or restarting
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
 
     @app.get("/events/recent", response_model=list[OperatorEvent])
     def recent_events(

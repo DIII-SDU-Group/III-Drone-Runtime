@@ -210,3 +210,32 @@ def test_a_px4_log_request_names_logs_or_only_lists(tmp_path, monkeypatch):
         server.shutdown()
         server.server_close()
         thread.join(timeout=1.0)
+
+
+def test_lifecycle_requests_carry_their_operation_and_the_progress_is_a_long_poll(tmp_path, monkeypatch):
+    socket_path = tmp_path / "daemon.sock"
+    monkeypatch.setenv("III_SYSTEM_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("III_SYSTEM_DAEMON_SOCKET", str(socket_path))
+    server = socketserver.ThreadingUnixStreamServer(str(socket_path), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = DaemonClient()
+        restart = client.restart(cold=True, select_nodes=[], include_dependencies=False,
+                                 operation_id="op-7", source="cli", title=None, hold_open=False)["echo"]
+        # Only the fields given: an unset title or hold_open is not sent.
+        assert restart["operation_id"] == "op-7" and restart["source"] == "cli"
+        assert "title" not in restart and "hold_open" not in restart
+        assert "operation_id" not in client.start(activate=True, select_nodes=[], include_dependencies=False)["echo"]
+        follow = client.lifecycle_progress("op-7", since=12, wait_sec=8.0)["echo"]
+        assert follow == {"command": "lifecycle_progress", "operation_id": "op-7", "since": 12, "wait_sec": 8.0,
+                          "daemon_timeout_sec": 13.0}
+        latest = client.lifecycle_progress()["echo"]
+        assert "operation_id" not in latest
+        update = client.lifecycle_progress_update("op-7", steps=[{"key": "confirm", "state": "done"}],
+                                                  finish={"ok": True})["echo"]
+        assert update["command"] == "lifecycle_progress_update" and update["finish"] == {"ok": True}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=1.0)
