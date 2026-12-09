@@ -192,6 +192,7 @@ from .px4_reboot import COMMAND_ID as PX4_REBOOT_COMMAND_ID, Px4Reboot
 from .safety import RuntimeMutationGate, vehicle_safety_state
 from .session import SessionMetadata
 from .session_logs import RuntimeSessionLogs
+from .arming_holds import CONFIGURATION_WRITE, PX4_PARAMETER_BASELINE, RuntimeArmingHolds
 from .simulation import SimulationRuntimeController
 from .state_bus import RuntimeStateBus
 from .supervision_health import SupervisionHealthCache
@@ -439,6 +440,7 @@ def create_app(
     mdns_advertiser: RuntimeApiAdvertiser | None = None,
     ros_executor: RuntimeRosExecutor | None = None,
     clock_monitor: ChronyClockMonitor | None = None,
+    arming_holds: RuntimeArmingHolds | None = None,
 ) -> FastAPI:
     runtime_settings = settings or RuntimeApiSettings.from_env()
     runtime_profile_policy = RuntimeProfilePolicy(runtime_settings.profile)
@@ -629,6 +631,10 @@ def create_app(
     runtime_ros_executor = ros_executor or RuntimeRosExecutor(
         rclpy_module=_optional_rclpy(),
         event_log=event_log,
+    )
+    # The Runtime's holds at III's arming authority (api.arming_holds).
+    runtime_arming_holds = arming_holds or RuntimeArmingHolds(
+        node_provider=lambda: runtime_ros_executor.node
     )
     runtime_mission_catalog_service = (
         mission_catalog_service
@@ -1277,6 +1283,7 @@ def create_app(
         awareness_state_provider=runtime_drone_awareness.state,
         clock_state_provider=runtime_clock.state,
         disarmed_activation_provider=disarmed_mission_activation_allowed,
+        other_arming_holds_provider=runtime_arming_holds.other_holds,
     )
     loop_holder: dict[str, asyncio.AbstractEventLoop | None] = {"loop": None}
     state_refresh_task: dict[str, asyncio.Task | None] = {"task": None}
@@ -1519,8 +1526,17 @@ def create_app(
             )
         return state
 
+    def sync_arming_holds() -> None:
+        """Once a second: the pre-arm gates' holds at the arming authority."""
+        try:
+            runtime_arming_holds.set_gate_holds(runtime_flight_gate.arming_hold_reasons())
+            runtime_arming_holds.send_due()
+        except Exception as exc:  # the next tick tries again
+            LIFECYCLE_LOGGER.warning("arming hold update failed: %s", exc)
+
     def observe_iii_lifecycle() -> None:
-        """Once a second: III's state and the daemon's flight data."""
+        """Once a second: III's state, the daemon's flight data, the arming holds."""
+        sync_arming_holds()
         try:
             runtime_lifecycle.observe(runtime_system.status())
             runtime_flight_data.refresh()
@@ -1679,6 +1695,7 @@ def create_app(
                 runtime_hil_charge_relay.subscribe,
                 runtime_hil_battery_status_relay.subscribe,
                 runtime_drone_awareness.subscribe,
+                runtime_arming_holds.subscribe,
             ]
         )
         await runtime_px4_adapter.start()
@@ -2244,7 +2261,8 @@ def create_app(
         session_metadata: SessionMetadata = Depends(require_browser_session),
     ):
         del session_metadata
-        response = runtime_configuration.apply(request)
+        with runtime_arming_holds.holding(CONFIGURATION_WRITE, "configuration write running"):
+            response = runtime_configuration.apply(request)
         runtime_state_bus.snapshot.configuration = runtime_configuration.state()
         return response
 
@@ -2276,7 +2294,8 @@ def create_app(
         session_metadata: SessionMetadata = Depends(require_browser_session),
     ):
         del session_metadata
-        response = runtime_configuration.load_snapshot(request)
+        with runtime_arming_holds.holding(CONFIGURATION_WRITE, "configuration snapshot load running"):
+            response = runtime_configuration.load_snapshot(request)
         runtime_state_bus.snapshot.configuration = runtime_configuration.state()
         return response
 
@@ -2597,7 +2616,7 @@ def create_app(
         the daemon checks them), or ``{"list": true}`` to only list PX4's logs
         (``iii flight-data px4-logs``). The daemon answers at once (``{"ok":
         true, "result": {"request": ...}}``) and refuses unless the aircraft
-        is disarmed and landed and, for a download, III's PX4 arming check can
+        is disarmed and landed and, for a download, III's arming authority can
         hold it on the ground; ``/cli/flight-data/status`` (``px4_log.request``)
         follows the request.
         """
@@ -2685,7 +2704,10 @@ def create_app(
         result: dict = {}
         if reason is None:
             try:
-                result = runtime_px4_baseline.apply()
+                with runtime_arming_holds.holding(
+                    PX4_PARAMETER_BASELINE, "PX4 parameter baseline being written"
+                ):
+                    result = runtime_px4_baseline.apply()
             except Exception as exc:
                 reason = str(exc)
         event_log.record_command_decision(

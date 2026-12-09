@@ -8,8 +8,8 @@ daemon's ``flight_data`` status once a second (``{"command":
 flights read from the tree, turns its changes into operator events, forwards
 ``iii flight-data pull``'s download requests (``request_px4_download``) and
 reads ``px4_log.blocking`` to refuse a mission start, a PX4 parameter baseline
-apply and a flight controller reboot while a PX4 log downloads (III's PX4
-arming check refuses arming meanwhile).
+apply and a flight controller reboot while a PX4 log downloads (III's arming
+authority has PX4 deny arming meanwhile).
 
 A flight controller reboot (``iii px4 reboot``, the daemon's ``px4_reboot``)
 drops the PX4 link on purpose. While it runs and is not overdue
@@ -361,8 +361,8 @@ def _changes(before: FlightDataStatus, after: FlightDataStatus) -> list[tuple[st
 
     old_log, new_log = before.px4_log, after.px4_log
     if new_log.blocking and not old_log.blocking:
-        out.append(("px4_logs", "PX4 log download in progress: arming is refused until it ends "
-                    "(boot, start, restart, shutdown and a mission start wait for it)", "warning",
+        out.append(("px4_logs", "PX4 log download in progress: arming is denied until it ends "
+                    "(restart, shutdown and a mission start wait for it)", "warning",
                     {"file": new_log.file, "flight_id": new_log.flight_id}))
     if _pulled_key(new_log.last_pulled) and _pulled_key(new_log.last_pulled) != _pulled_key(old_log.last_pulled):
         pulled = new_log.last_pulled or {}

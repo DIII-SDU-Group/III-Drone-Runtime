@@ -236,8 +236,8 @@ def test_px4_log_download_changes_are_px4_logs_events():
         (
             "px4_logs",
             "warning",
-            "PX4 log download in progress: arming is refused until it ends "
-            "(boot, start, restart, shutdown and a mission start wait for it)",
+            "PX4 log download in progress: arming is denied until it ends "
+            "(restart, shutdown and a mission start wait for it)",
         ),
         ("px4_logs", "info", "PX4 log 2026-12-02_14-03-01Z.ulg pulled into flight 2026-12-02_14-02-10Z"),
         ("px4_logs", "info", "PX4 log download ended: arming is allowed again"),

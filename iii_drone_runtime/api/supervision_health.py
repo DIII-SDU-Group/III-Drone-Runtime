@@ -25,7 +25,7 @@ OPERATOR_SUBSYSTEM_MEMBERS = {
     ),
     "payload": ("payload", "charger_gripper"),
     "configuration": ("configuration", "configuration_server"),
-    "supervision": ("supervision",),
+    "supervision": ("supervision", "arming_authority"),
 }
 REQUIRED_OPERATOR_SUBSYSTEMS = tuple(OPERATOR_SUBSYSTEM_MEMBERS)
 # SubsystemHealthStatus codes, by severity.

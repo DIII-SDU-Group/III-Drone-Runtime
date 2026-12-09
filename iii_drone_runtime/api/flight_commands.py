@@ -253,6 +253,7 @@ class FlightCommandGate:
         awareness_state_provider: Callable[[], DroneAwarenessState] | None = None,
         clock_state_provider: Callable[[], Any] | None = None,
         disarmed_activation_provider: Callable[[Any, str], bool] | None = None,
+        other_arming_holds_provider: Callable[[], list[str]] | None = None,
     ):
         self.vehicle_state_provider = vehicle_state_provider
         self.system_state_provider = system_state_provider
@@ -265,6 +266,9 @@ class FlightCommandGate:
         # (mission state, mode key) -> whether that mode may start from a
         # disarmed, landed aircraft. Without it every mission starts airborne.
         self.disarmed_activation_provider = disarmed_activation_provider
+        # The arming authority's holds of other owners (a PX4 log download,
+        # ...): PX4 denies arming for them, so the arm permission says why.
+        self.other_arming_holds_provider = other_arming_holds_provider
 
     def disabled_reasons(self, command_id: str, *, mode_key: str | None = None) -> list[str]:
         if command_id == CommandId.PX4_HOLD.value:
@@ -402,23 +406,40 @@ class FlightCommandGate:
             return []
         return [transport.get("degraded_reason") or "PX4 command transport is unavailable"]
 
-    def _arm_reasons(self) -> list[str]:
+    def arming_hold_reasons(self) -> dict[str, str]:
+        """The pre-arm gates that are also holds at III's arming authority
+        (``arming_holds``), so PX4 denies RC and QGroundControl arming for
+        them too: hold name -> reason (the same text as the Runtime's own
+        refusal)."""
+        from .arming_holds import CLOCK_NOT_SETTLED, CUSTOM_OPERATION_SELECTED
+
         vehicle = self.vehicle_state_provider.state()
-        reasons = []
-        if vehicle.arming_checks_passed is not True:
-            reasons.append("PX4 arming checks have not passed")
+        holds: dict[str, str] = {}
         # PX4 reselects the last armable mode on disarm, so a flight that
         # ended from Custom Operation leaves it selected. Armed on the ground
         # it holds a hover setpoint at ground level: the motors spool up and
         # PX4 believes it is flying. Arming on a cable is the cable take-off.
         awareness = self.awareness_state_provider() if self.awareness_state_provider else None
         if vehicle.nav_state == "custom_operation" and not (awareness is not None and awareness.on_cable is True):
-            reasons.append(
+            holds[CUSTOM_OPERATION_SELECTED] = (
                 "Custom Operation is still selected from the last flight; select Hold (iii px4 hold) before arming"
             )
         clock = self.clock_state_provider() if self.clock_state_provider else None
         if clock is not None and clock.applicable and not clock.settled:
-            reasons.append(f"onboard clock is not settled: {clock.detail}")
+            holds[CLOCK_NOT_SETTLED] = f"onboard clock is not settled: {clock.detail}"
+        return holds
+
+    def _arm_reasons(self) -> list[str]:
+        vehicle = self.vehicle_state_provider.state()
+        reasons = []
+        if vehicle.arming_checks_passed is not True:
+            reasons.append("PX4 arming checks have not passed")
+        reasons.extend(self.arming_hold_reasons().values())
+        if self.other_arming_holds_provider is not None:
+            try:
+                reasons.extend(self.other_arming_holds_provider())
+            except Exception:  # the reasons never fail the permission
+                pass
         return reasons
 
     def _takeoff_reasons(self) -> list[str]:
