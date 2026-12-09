@@ -64,7 +64,7 @@ def newest_log_session(profile_root: Path | None) -> LogSession | None:
         return None
     try:
         dates = [path for path in profile_root.iterdir() if path.is_dir() and _DATE.match(path.name)]
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         return None
     for date in sorted(dates, key=lambda path: path.name, reverse=True):
         try:
@@ -151,7 +151,7 @@ class LogSourceProvider:
             return None
         try:
             return self._session()
-        except Exception:
+        except Exception:  # silent: a status read never fails; the fallback stands in
             return None
 
     def list_sources(self) -> list[LogSource]:
@@ -306,7 +306,7 @@ class _AppendedLineReader:
             with self._path.open("rb") as handle:
                 handle.seek(self._offset)
                 data = handle.read(status.st_size - self._offset)
-        except OSError:
+        except OSError:  # silent: absent or unreadable; the fallback stands in
             return []
         self._offset += len(data)
         chunks = (self._partial + data).split(b"\n")

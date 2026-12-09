@@ -71,14 +71,14 @@ class CustomOperationStatusCache:
             return
         try:
             self._legacy_publisher_available = count_publishers(self.legacy_topic) > 0
-        except Exception:
+        except Exception:  # silent: a status read never fails; the fallback stands in
             return
 
     def legacy_mode_id(self) -> int | None:
         legacy = self._legacy_status or {}
         try:
             return int(legacy["mode_id"])
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError):  # silent: not a valid value; the fallback stands in
             return None
 
     def mode_id(self) -> int | None:
@@ -189,6 +189,6 @@ class CustomOperationStatusCache:
 def _parse_legacy_status(raw: str) -> dict[str, Any]:
     try:
         payload = json.loads(raw)
-    except Exception:
+    except Exception:  # silent: a status read never fails; the fallback stands in
         return {"raw": raw}
     return payload if isinstance(payload, dict) else {"raw": raw}

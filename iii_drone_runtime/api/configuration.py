@@ -1284,7 +1284,7 @@ class ConfigurationRuntimeController:
     def _status_after_denial(self) -> ConfigurationStatus:
         try:
             return self.adapter.manifest().status
-        except Exception:
+        except Exception:  # silent: a status read never fails; the fallback stands in
             return ConfigurationStatus()
 
     def _permission_payload(

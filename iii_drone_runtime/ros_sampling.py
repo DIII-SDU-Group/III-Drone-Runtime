@@ -285,6 +285,6 @@ def _take(subscription: Any) -> Any | None:
     try:
         with subscription.handle:
             taken = subscription.handle.take_message(subscription.msg_type, subscription.raw)
-    except InvalidHandle:
+    except InvalidHandle:  # silent: a status read never fails; the fallback stands in
         return None
     return None if taken is None else taken[0]

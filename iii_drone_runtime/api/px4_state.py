@@ -106,7 +106,7 @@ class HilSimBatteryChargeRelay:
         try:
             from px4_msgs.msg import SimBatteryCharge
             from rclpy.qos import qos_profile_sensor_data
-        except Exception:
+        except Exception:  # silent: not installed in this environment; the fallback stands in
             return []
 
         self._publisher = node.create_publisher(
@@ -148,7 +148,7 @@ class HilPx4BatteryStatusRelay:
         try:
             from px4_msgs.msg import BatteryStatus
             from rclpy.qos import qos_profile_sensor_data
-        except Exception:
+        except Exception:  # silent: not installed in this environment; the fallback stands in
             return []
         self._publisher = node.create_publisher(
             BatteryStatus, self.output_topic, qos_profile_sensor_data
@@ -196,7 +196,7 @@ class RosPx4StateCache:
                 VehicleStatus,
             )
             from rclpy.qos import qos_profile_sensor_data
-        except Exception:
+        except Exception:  # silent: a status read never fails; the fallback stands in
             return []
         # Vehicle status and land detection (1-2 Hz): every message, in order.
         subscriptions = [
@@ -630,7 +630,7 @@ def _parse_timestamp(value: Any) -> datetime | None:
         return None
     try:
         return datetime.fromisoformat(value)
-    except ValueError:
+    except ValueError:  # silent: not a valid value; the fallback stands in
         return None
 
 
@@ -688,7 +688,7 @@ def _optional_float(message: Any, field_name: str) -> float | None:
     try:
         numeric = float(value)
         return numeric if numeric == numeric and abs(numeric) != float("inf") else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return None
 
 

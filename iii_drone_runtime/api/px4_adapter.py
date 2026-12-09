@@ -20,6 +20,7 @@ import math
 import os
 import threading
 from typing import Any
+import warnings
 
 from iii_drone_contracts import (
     ActionStartResponse,
@@ -176,7 +177,11 @@ async def default_mavsdk_system_factory(endpoint: str) -> Any:
     the gRPC channel. The link's system and component ids are the unit's.
     """
     try:
-        from mavsdk import System
+        with warnings.catch_warnings():
+            # mavsdk 3.x announces its rename to mavsdk-grpc (5 lines at
+            # every start); the API used here is unchanged.
+            warnings.filterwarnings("ignore", category=FutureWarning, message=".*mavsdk.*")
+            from mavsdk import System
     except ImportError as exc:
         raise MavsdkSystemFactoryUnavailable("mavsdk Python package is not installed") from exc
 
@@ -264,7 +269,7 @@ class PersistentPx4CommandAdapter:
             task.cancel()
             try:
                 await task
-            except (asyncio.CancelledError, asyncio.TimeoutError):
+            except (asyncio.CancelledError, asyncio.TimeoutError):  # silent: cancelled on purpose
                 pass
         await self._close_system()
         self._loop = None
@@ -441,7 +446,7 @@ class PersistentPx4CommandAdapter:
                     self._set_status(last_error=f"{exc}; PX4 cleanup failed: {cleanup_exc}")
                 try:
                     await asyncio.wait_for(self._stopped.wait(), timeout=self.reconnect_backoff_seconds)
-                except TimeoutError:
+                except TimeoutError:  # silent: a status read never fails; the fallback stands in
                     pass
 
     async def _create_system(self, deadline: float) -> Any:
@@ -801,7 +806,7 @@ class Px4CommandHandlers:
 def _run_async_blocking(awaitable: Awaitable[Px4CommandTelemetry]) -> Px4CommandTelemetry:
     try:
         asyncio.get_running_loop()
-    except RuntimeError:
+    except RuntimeError:  # silent: a status read never fails; the fallback stands in
         return asyncio.run(awaitable)
     raise RuntimeError("PX4 command dispatch cannot run inside an active event loop")
 

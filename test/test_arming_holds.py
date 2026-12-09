@@ -243,10 +243,17 @@ def test_an_unreachable_authority_is_reported_logged_and_refuses_a_required_hold
     except ArmingHoldUnavailable as exc:
         assert "arming cannot be held for PX4 parameter baseline being written" in str(exc)
     assert ran == []
-    # Back: logged once, and the holds go out.
+    # Back: logged once (INFO), and the holds go out.
     records.clear()
-    client.ready = True
-    holds.send_due()
+    records.setLevel(logging.INFO)
+    logger = logging.getLogger("iii_drone_runtime.arming_holds")
+    level = logger.level
+    logger.setLevel(logging.INFO)
+    try:
+        client.ready = True
+        holds.send_due()
+    finally:
+        logger.setLevel(level)
     assert "reachable again" in records.text
     assert holds.state()["reachable"] is True
     assert client.requests[-1][:2] == (OP_HOLD, "runtime_api/clock_not_settled")
@@ -275,3 +282,80 @@ def test_other_owners_holds_explain_the_arm_permission():
     # A stale status says nothing.
     clock.now += 10.0
     assert holds.other_holds() == [] and holds.authority() is None
+
+
+# -- logging: an unreachable authority, refusals and call failures (logging audit R6-R8)
+
+
+class _RefusingClient(_Client):
+    def __init__(self, ready=True):
+        super().__init__(ready)
+        self.response = SimpleNamespace(accepted=False, message="owner not allowed")
+        self.raise_exc = None
+
+    def call_async(self, request):
+        self.requests.append((request.op, request.owner, request.reason, request.ttl_s))
+        client = self
+
+        class _F(_Future):
+            def result(self):
+                if client.raise_exc is not None:
+                    raise client.raise_exc
+                return client.response
+
+        return _F(None)
+
+
+def test_unreachable_authority_with_wanted_holds_warns_once_and_logs_recovery(caplog, monkeypatch):
+    # ROS's launch logger class (launch_testing plugin) does not propagate.
+    monkeypatch.setattr(logging.getLogger("iii_drone_runtime.arming_holds"), "propagate", True)
+    caplog.set_level("INFO", logger="iii_drone_runtime.arming_holds")
+    clock = _Clock()
+    client = _Client(ready=False)
+    holds = _holds(client, clock)
+    holds.send_due()  # no wanted holds: nothing to say
+    assert not caplog.records
+    holds.hold(CLOCK_NOT_SETTLED, "clock not settled")
+    clock.now += 5.0
+    holds.send_due()
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "1 wanted hold(s) not sent, arming is NOT held for runtime_api/clock_not_settled" in warnings[0].getMessage()
+    assert "PX4 does not deny arming for them" in warnings[0].getMessage()
+    holds.send_due()  # still unreachable: said once
+    assert len([r for r in caplog.records if r.levelname == "WARNING"]) == 1
+    client.ready = True
+    holds.send_due()
+    infos = [r.getMessage() for r in caplog.records if r.levelname == "INFO"]
+    assert len(infos) == 1
+    assert infos[0].startswith("III's arming authority is reachable again after ")
+    assert infos[0].endswith(": sending 1 hold(s)")
+    assert client.requests[-1][1] == "runtime_api/clock_not_settled"
+
+
+def test_refusals_and_call_failures_are_logged_once_per_text_and_recovery_once(caplog, monkeypatch):
+    # ROS's launch logger class (launch_testing plugin) does not propagate.
+    monkeypatch.setattr(logging.getLogger("iii_drone_runtime.arming_holds"), "propagate", True)
+    caplog.set_level("INFO", logger="iii_drone_runtime.arming_holds")
+    clock = _Clock()
+    client = _RefusingClient()
+    holds = _holds(client, clock)
+    holds.hold(CLOCK_NOT_SETTLED, "clock not settled")
+    for _ in range(3):
+        clock.now += 5.0
+        holds.send_due()
+    refusals = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert refusals == ["the arming authority refused runtime_api/clock_not_settled: owner not allowed"]
+    client.raise_exc = RuntimeError("executor gone")
+    for _ in range(2):
+        clock.now += 5.0
+        holds.send_due()
+    failures = [r.getMessage() for r in caplog.records if "call for" in r.getMessage()]
+    assert failures == ["arming hold call for runtime_api/clock_not_settled failed: executor gone"]
+    client.raise_exc = None
+    client.response = SimpleNamespace(accepted=True, message="")
+    for _ in range(2):
+        clock.now += 5.0
+        holds.send_due()
+    recovered = [r.getMessage() for r in caplog.records if "accepted" in r.getMessage()]
+    assert recovered == ["the arming authority accepted runtime_api/clock_not_settled again"]

@@ -105,3 +105,33 @@ def test_event_source_labels_distinguish_runtime_and_local_sources():
 
     assert runtime_event.source == EventSource.RUNTIME
     assert cli_event.source == EventSource.CLI
+
+
+def test_command_results_are_logged_with_their_outcome_and_duration(caplog, monkeypatch):
+    # ROS's launch logger class (launch_testing plugin) does not propagate.
+    monkeypatch.setattr(logging.getLogger("iii_drone_runtime.events"), "propagate", True)
+    from iii_drone_contracts import CommandResultMessage
+    from iii_drone_contracts.envelopes import CommandRejection
+
+    caplog.set_level(logging.INFO, logger="iii_drone_runtime.events")
+    log = RuntimeEventLog()
+    log.record_command_decision(
+        command_id="px4.takeoff", request_id="req-9", accepted=True, reason=None, client_label="gui"
+    )
+    log.record_command_result(
+        CommandResultMessage(request_id="req-9", command_id="px4.takeoff", status="succeeded")
+    )
+    log.record_command_result(
+        CommandResultMessage(
+            request_id="req-10",
+            command_id="px4.land",
+            status="rejected",
+            rejection=CommandRejection(code="conflict", message="vehicle not armed"),
+        )
+    )
+    messages = [(r.levelname, r.getMessage()) for r in caplog.records]
+    assert messages[0] == ("INFO", "command accepted: px4.takeoff (request req-9, client gui)")
+    assert messages[1][0] == "INFO"
+    assert messages[1][1].startswith("command px4.takeoff succeeded (request req-9, ")
+    assert messages[1][1].endswith(" s)")
+    assert messages[2] == ("WARNING", "command px4.land rejected (request req-10): vehicle not armed")

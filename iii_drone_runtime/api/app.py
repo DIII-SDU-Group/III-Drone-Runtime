@@ -228,7 +228,7 @@ EVERY_MISSION_CAPABILITY = ("payload", "perception", "overview")
 def _executor_in_charge(value: object) -> int | None:
     try:
         return None if value is None else int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return None
 
 
@@ -406,7 +406,7 @@ def _optional_rclpy():
     try:
         import rclpy
         import rclpy.executors
-    except Exception:
+    except Exception:  # silent: not installed in this environment; the fallback stands in
         return None
     return rclpy
 
@@ -539,14 +539,14 @@ def create_app(
             return runtime_system.log_dir(
                 entity_id, session_dir=session.directory if session else None
             )
-        except TypeError:
+        except TypeError:  # silent: not a valid value; the fallback stands in
             # A system adapter without session folders.
             return runtime_system.log_dir(entity_id)
 
     def tail_log_source(source_id: str, *, lines: int) -> list[dict]:
         try:
             return runtime_log_sources.tail(source_id, lines=lines)
-        except KeyError:
+        except KeyError:  # silent: not a valid value; the fallback stands in
             return runtime_log_sources.tail_directory(
                 source_id, Path(entity_log_dir(source_id)), lines=lines
             )
@@ -1589,13 +1589,28 @@ def create_app(
             )
         return state
 
+    periodic_failures: dict[str, str] = {}
+
+    def periodic_outcome(subject: str, exc: Exception | None) -> None:
+        """Log a once-a-second task's failure once per text, and its recovery once."""
+        if exc is None:
+            if periodic_failures.pop(subject, None) is not None:
+                LIFECYCLE_LOGGER.info("%s recovered", subject)
+            return
+        failure = f"{type(exc).__name__}: {exc}"
+        if periodic_failures.get(subject) != failure:
+            LIFECYCLE_LOGGER.warning("%s failed: %s; retrying every second", subject, failure)
+        periodic_failures[subject] = failure
+
     def sync_arming_holds() -> None:
         """Once a second: the pre-arm gates' holds at the arming authority."""
         try:
             runtime_arming_holds.set_gate_holds(runtime_flight_gate.arming_hold_reasons())
             runtime_arming_holds.send_due()
         except Exception as exc:  # the next tick tries again
-            LIFECYCLE_LOGGER.warning("arming hold update failed: %s", exc)
+            periodic_outcome("arming hold update", exc)
+            return
+        periodic_outcome("arming hold update", None)
 
     def observe_iii_lifecycle() -> None:
         """Once a second: III's state, the daemon's flight data, the arming holds."""
@@ -1607,7 +1622,9 @@ def create_app(
             publish_system_state()
             publish_flight_data_state()
         except Exception as exc:  # the next tick tries again
-            LIFECYCLE_LOGGER.warning("III lifecycle observation failed: %s", exc)
+            periodic_outcome("III lifecycle observation", exc)
+            return
+        periodic_outcome("III lifecycle observation", None)
 
     dispatcher = dispatch_registry or DispatchRegistry.empty()
     if dispatch_registry is None:
@@ -1796,7 +1813,7 @@ def create_app(
                         task.cancel()
                         try:
                             await task
-                        except asyncio.CancelledError:
+                        except asyncio.CancelledError:  # silent: cancelled on purpose
                             pass
                 try:
                     runtime_lifecycle_progress.stop()
@@ -3046,7 +3063,7 @@ def create_app(
                 await websocket.send_json(row)
         except KeyError:
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-        except WebSocketDisconnect:
+        except WebSocketDisconnect:  # silent: the client went away
             return
 
     @app.websocket("/ws")

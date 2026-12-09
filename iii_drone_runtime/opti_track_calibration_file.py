@@ -97,7 +97,7 @@ def configured_rigid_body_id(environment: Mapping[str, str] = os.environ) -> int
     text = (environment.get(RIGID_BODY_VARIABLE) or "").strip()
     try:
         value = int(text)
-    except ValueError:
+    except ValueError:  # silent: not a number; no rigid body is configured
         return None
     return value if value >= 0 else None
 
@@ -248,9 +248,9 @@ def load_calibration(path: Path, rigid_body_id: int) -> CalibrationLoad:
     backup_path = Path(str(path) + BACKUP_SUFFIX)
     try:
         backup = read_calibration(backup_path)
-    except FileNotFoundError:
+    except FileNotFoundError:  # silent: the reason is returned to the caller
         return CalibrationLoad(False, reason=f"{invalid}; {RECALIBRATE}")
-    except (CalibrationFileError, OSError):
+    except (CalibrationFileError, OSError):  # silent: the reason is returned to the caller
         return CalibrationLoad(False, reason=f"{invalid}; the backup {backup_path} is unusable too; {RECALIBRATE}")
     if backup.rigid_body_id != rigid_body_id:
         return CalibrationLoad(
@@ -285,7 +285,7 @@ def _atomic_write(path: Path, data: bytes) -> None:
     except BaseException:
         try:
             os.unlink(temporary)
-        except FileNotFoundError:
+        except FileNotFoundError:  # silent: no temporary file left to remove
             pass
         raise
     _fsync_directory(path.parent)

@@ -50,7 +50,7 @@ def _fresh(inputs: CableHoldInputs) -> bool:
         return False
     try:
         age = float(age)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return False
     # A negative age is "no frame" (-1 in the messages); NaN is never fresh.
     return math.isfinite(age) and 0.0 <= age <= GRIPPER_STATUS_MAX_AGE_S

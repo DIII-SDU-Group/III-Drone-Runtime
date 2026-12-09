@@ -287,7 +287,7 @@ class PayloadStatusCache:
         try:
             from std_msgs.msg import Float32
             from iii_drone_interfaces.msg import ChargerOperatingMode, ChargerStatus, GripperStatus
-        except Exception:
+        except Exception:  # silent: not installed in this environment; the fallback stands in
             return []
         return [
             create_sampled_subscription(node, Float32, "/payload/charger_gripper/battery_voltage", self.handle_battery_voltage, 10),
@@ -303,7 +303,7 @@ class PayloadStatusCache:
         try:
             from iii_drone_interfaces.msg import GripperCommandState
             from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-        except Exception:
+        except Exception:  # silent: not installed in this environment; the fallback stands in
             return []
         qos = QoSProfile(depth=1)
         qos.reliability = ReliabilityPolicy.RELIABLE

@@ -305,7 +305,7 @@ class PerceptionStatusCache:
                 PylonOverviewStatus as PylonOverviewStatusMsg,
                 StringStamped,
             )
-        except Exception:
+        except Exception:  # silent: not installed in this environment; the fallback stands in
             return []
         subscriptions = [
             create_batched_subscription(node, StringStamped, "/perception/pl_mapper/state", self.handle_pl_mapper_state, 10),
@@ -429,7 +429,7 @@ class PerceptionStatusCache:
             return
         try:
             self._live_powerline_publisher_available = count_publishers("/perception/pl_mapper/powerline") > 0
-        except Exception:
+        except Exception:  # silent: a status read never fails; the fallback stands in
             return
         if self._live_powerline_publisher_available and self._live_powerline_line_count is not None:
             self._last_powerline_update_at = _utc_now()
@@ -683,7 +683,7 @@ class PerceptionCommandHandlers:
             return ""
         try:
             return str(self.flight_id_provider() or "")
-        except Exception:
+        except Exception:  # silent: a status read never fails; the fallback stands in
             return ""
 
     def _reject(self, request: CommandRequest, reason: str, code: ErrorCode) -> ActionStartResponse:
@@ -756,7 +756,7 @@ def _ros_message_to_dict(message: Any) -> dict[str, Any]:
         from rosidl_runtime_py.convert import message_to_ordereddict
 
         return dict(message_to_ordereddict(message))
-    except Exception:
+    except Exception:  # silent: not installed in this environment; the fallback stands in
         return {
             name: getattr(message, name)
             for name in getattr(message, "get_fields_and_field_types", lambda: {})()
@@ -778,7 +778,7 @@ _FIX_TYPE_LABELS = {
 def _finite_or_none(value: Any) -> float | None:
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return None
     return number if number == number and abs(number) != float("inf") else None
 
@@ -836,7 +836,7 @@ def powerline_estimate_label(message: Any) -> str:
     value = getattr(message, "estimate", 0)
     try:
         return POWERLINE_ESTIMATE_LABELS.get(int(value), f"unknown ({int(value)})")
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return "unspecified"
 
 

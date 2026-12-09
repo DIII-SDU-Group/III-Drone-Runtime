@@ -63,7 +63,7 @@ EventSink = Callable[[str, str, str, dict[str, Any]], None]
 def format_eta(seconds: Any) -> str | None:
     try:
         value = float(seconds)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return None
     if value < 0:
         return None

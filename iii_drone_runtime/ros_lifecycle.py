@@ -117,26 +117,26 @@ class RuntimeRosExecutor:
         if self._executor is not None:
             try:
                 self._executor.wake()
-            except Exception:
+            except Exception:  # silent: teardown or cleanup, best effort
                 pass
         if self._thread is not None:
             self._thread.join(timeout=2.0)
         if self._executor is not None and self._node is not None:
             try:
                 self._executor.remove_node(self._node)
-            except Exception:
+            except Exception:  # silent: teardown or cleanup, best effort
                 pass
         if self._sampler is not None:
             try:
                 self._sampler.destroy()
-            except Exception:
+            except Exception:  # silent: teardown or cleanup, best effort
                 pass
         if self._node is not None and hasattr(self._node, "destroy_node"):
             self._node.destroy_node()
         if self._rclpy is not None and hasattr(self._rclpy, "shutdown"):
             try:
                 self._rclpy.shutdown()
-            except Exception:
+            except Exception:  # silent: teardown or cleanup, best effort
                 pass
         self._thread = None
         self._executor = None
@@ -154,7 +154,7 @@ class RuntimeRosExecutor:
         while True:
             try:
                 updates.append(self._queue.get_nowait())
-            except Empty:
+            except Empty:  # silent: a status read never fails; the fallback stands in
                 return updates
 
     def record_availability_change(self, label: str, available: bool, reason: str | None = None) -> None:

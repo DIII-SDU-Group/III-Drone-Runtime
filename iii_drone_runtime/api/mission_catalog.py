@@ -365,7 +365,7 @@ class MissionCatalogCommandHandlers:
         try:
             reasons = list(self.capability_reasons(refusal))
         except Exception:  # the refusal never fails on the explanation
-            return refusal
+            return refusal  # silent: the refusal stands without the explanation
         return refusal + ("; supervision: " + "; ".join(reasons) if reasons else "")
 
     def _reject(self, request: CommandRequest, reason: str, *, mutating: bool) -> ActionStartResponse:

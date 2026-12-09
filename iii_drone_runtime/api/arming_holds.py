@@ -103,6 +103,9 @@ class RuntimeArmingHolds:
         # Since when wanted holds could not be sent (None: they could), for the WARN.
         self._unsent_since: float | None = None
         self._unsent_detail: str | None = None
+        # Per owner the last refusal or call failure that was logged (each
+        # logged once, and the acceptance after one once).
+        self._reported_refusal: dict[str, str] = {}
 
     @staticmethod
     def owner(name: str) -> str:
@@ -331,21 +334,27 @@ class RuntimeArmingHolds:
             )
 
     def _note_unsent(self, detail: str | None) -> None:
-        """WARN once when wanted holds cannot be sent, and once when they can again."""
+        """WARN once when wanted holds cannot be sent; INFO once when they can again."""
         now = self._clock()
         if detail is not None:
             with self._lock:
                 wanted = sorted(self._wanted)
             if wanted and self._unsent_since is None:
                 self._unsent_since, self._unsent_detail = now, detail
+                # The safety finding of the logging audit (R6): pre-arm gate
+                # holds that do not reach PX4 were silent.
                 LOGGER.warning(
-                    "III's arming authority is unreachable (%s): arming is NOT held for %s; sent once it is back",
-                    detail, ", ".join(wanted),
+                    "III's arming authority %s is unreachable (%s): %d wanted hold(s) not sent, arming is NOT "
+                    "held for %s; PX4 does not deny arming for them; sent once it is back",
+                    HOLD_SERVICE, detail, len(wanted), ", ".join(wanted),
                 )
             return
         if self._unsent_since is not None:
-            LOGGER.warning(
-                "III's arming authority is reachable again after %.0f s: holds sent", now - self._unsent_since
+            with self._lock:
+                count = len(self._wanted)
+            LOGGER.info(
+                "III's arming authority is reachable again after %.0f s: sending %d hold(s)",
+                now - self._unsent_since, count,
             )
             self._unsent_since = self._unsent_detail = None
 
@@ -373,6 +382,26 @@ class RuntimeArmingHolds:
         for owner, reason in holds:
             self._call(client, self._request(OP_HOLD, owner, reason))
 
+    def _report_outcome(self, owner: str, failure: str | None, kind: str) -> None:
+        """Log a refusal or call failure once per (owner, text), and the recovery once."""
+        with self._lock:
+            previous = self._reported_refusal.get(owner)
+            if failure is None:
+                if previous is None:
+                    return
+                del self._reported_refusal[owner]
+            else:
+                key = f"{kind}: {failure}"
+                if previous == key:
+                    return
+                self._reported_refusal[owner] = key
+        if failure is None:
+            LOGGER.info("the arming authority accepted %s again", owner)
+        elif kind == "refused":
+            LOGGER.warning("the arming authority refused %s: %s", owner, failure)
+        else:
+            LOGGER.warning("arming hold call for %s failed: %s", owner, failure)
+
     def _call(self, client: Any, request: Any) -> None:
         future = client.call_async(request)
 
@@ -381,10 +410,13 @@ class RuntimeArmingHolds:
                 response = completed.result()
             except Exception as exc:
                 self._last_refusal = f"{owner}: {exc}"
+                self._report_outcome(owner, str(exc), "call")
                 return
             if response is not None and not response.accepted:
                 self._last_refusal = f"{owner}: {response.message}"
-                LOGGER.warning("the arming authority refused %s: %s", owner, response.message)
+                self._report_outcome(owner, str(response.message), "refused")
+            elif response is not None:
+                self._report_outcome(owner, None, "accepted")
 
         if hasattr(future, "add_done_callback"):
             future.add_done_callback(done)
