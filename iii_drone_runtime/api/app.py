@@ -556,6 +556,12 @@ def create_app(
     )
     runtime_supervision_health = supervision_health or SupervisionHealthCache()
     runtime_mission_status = mission_status or MissionStatusCache()
+    # A mission refused for a missing capability names supervision's reason
+    # for each entity of it that is down (automatic recovery, its attempt).
+    if hasattr(runtime_mission_status, "set_capability_reasons") and hasattr(
+        runtime_supervision_health, "capability_reasons"
+    ):
+        runtime_mission_status.set_capability_reasons(runtime_supervision_health.capability_reasons)
     runtime_operation_status = operation_status or CustomOperationStatusCache()
     runtime_payload_status = payload_status or PayloadStatusCache()
     runtime_perception_status = perception_status or PerceptionStatusCache()
@@ -1660,6 +1666,7 @@ def create_app(
                 vehicle_state_provider=runtime_px4_state.state,
             ),
             event_log=event_log,
+            capability_reasons=getattr(runtime_supervision_health, "capability_reasons_in", None),
         )
         register_opti_track_calibration_command_handlers(
             dispatcher,

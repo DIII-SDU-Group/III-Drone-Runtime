@@ -325,3 +325,23 @@ def test_runtime_api_exposes_required_subsystem_health():
     assert rows["configuration"]["ready"] is True
     # The daemon publishing the health message is the supervision subsystem.
     assert rows["supervision"]["ready"] is True
+
+
+def test_capability_reasons_name_the_down_entities_of_a_capability():
+    from iii_drone_runtime.api.supervision_health import CAPABILITY_MEMBERS
+
+    assert set(CAPABILITY_MEMBERS) == {"perception", "payload", "overview"}
+    assert "sim_assets" in CAPABILITY_MEMBERS["perception"] and "cable_camera" in CAPABILITY_MEMBERS["perception"]
+    cache = SupervisionHealthCache()
+    assert cache.capability_reasons(["perception"]) == []
+    cache.handle_message(SimpleNamespace(subsystems=[
+        SimpleNamespace(subsystem_id="sim_assets", ready=False, reason="recovering: killed by SIGKILL"),
+        SimpleNamespace(subsystem_id="pl_mapper", ready=True, reason=""),
+        SimpleNamespace(subsystem_id="pylon_overview_provider", ready=False, reason=""),
+    ]))
+    assert cache.capability_reasons(["perception"]) == ["sim_assets: recovering: killed by SIGKILL"]
+    assert cache.capability_reasons(["overview"]) == ["pylon_overview_provider: not ready"]
+    assert cache.capability_reasons_in("mission x needs payload, which is not active") == []
+    assert cache.capability_reasons_in("needs perception and overview") == [
+        "sim_assets: recovering: killed by SIGKILL", "pylon_overview_provider: not ready",
+    ]
