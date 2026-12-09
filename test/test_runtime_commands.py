@@ -1,4 +1,7 @@
+import json
 from types import SimpleNamespace
+
+import pytest
 
 from fastapi.testclient import TestClient
 
@@ -354,71 +357,40 @@ def test_system_start_runs_canonical_boot_start_and_reports_readiness_stages():
     ]
 
 
-def test_whole_graph_stop_start_confirms_pending_boot_after_fresh_start():
-    class _ConfigurationAdapter:
-        def __init__(self, daemon):
-            self.daemon = daemon
-            self.pending = True
-            self.activations = 0
-
-        def manifest(self):
-            return ConfigurationManifest(
-                status=ConfigurationStatus(
-                    configuration_server_available=True,
-                    pending_restart=self.pending,
-                )
-            )
-
-        def activate_pending_boot_parameters(self):
-            assert any(call[0] == "start" for call in self.daemon.calls)
-            self.activations += 1
-            self.pending = False
-            return {
-                "success": True,
-                "activated_parameter_names": ["/control/immutable_name"],
-            }
-
-    daemon = _FakeDaemonClient()
-    configuration = _ConfigurationAdapter(daemon)
-    client = _client(daemon, configuration_adapter=configuration)
-    headers = _headers(client)
-
-    response = client.post(
-        "/commands/actions/start",
-        headers=headers,
-        json={
-            "request_id": "whole-graph-start",
-            "command_id": "runtime.start",
-            "parameters": {
-                "activate": True,
-                "select_nodes": [],
-                "include_dependencies": False,
-            },
-        },
-    ).json()
-
-    assert response["accepted"] is True
-    result = response["result"]["daemon"]
-    assert result["configuration_boot_confirmation"]["success"] is True
-    assert configuration.activations == 1
-
-
-def test_whole_graph_start_stops_graph_when_pending_readback_confirmation_fails():
+@pytest.mark.parametrize("command_id", ["runtime.start", "runtime.system_start"])
+def test_a_stack_start_never_confirms_pending_boot_values_nor_stops_the_stack(command_id):
+    # A constant applied while III runs stays pending: a start keeps every
+    # node's process, which still holds the value it booted with. Only the
+    # cold restart of III confirms it; the start must not try, fail and stop
+    # the stack again.
     class _ConfigurationAdapter:
         def manifest(self):
             return ConfigurationManifest(
                 status=ConfigurationStatus(
                     configuration_server_available=True,
                     pending_restart=True,
+                    pending_constant_names=["/control/immutable_name"],
+                    pending_boot_values={"/control/immutable_name": "beta"},
                 )
             )
 
         def activate_pending_boot_parameters(self):
-            raise RuntimeError(
-                "fresh runtime readback does not match pending boot values"
-            )
+            raise AssertionError("a start must not confirm pending boot values")
 
-    daemon = _FakeDaemonClient()
+    class _StoppedDaemon(_FakeDaemonClient):
+        """Booted with the stack stopped until a start."""
+
+        def status(self):
+            self.calls.append(("status",))
+            started = any(call[0] == "start" for call in self.calls)
+            return {
+                "booted": True,
+                "active": started,
+                "managed_nodes": {"node-a": "active" if started else "unconfigured"},
+                "services": {},
+            }
+
+    daemon = _StoppedDaemon()
     client = _client(daemon, configuration_adapter=_ConfigurationAdapter())
     headers = _headers(client)
 
@@ -426,18 +398,16 @@ def test_whole_graph_start_stops_graph_when_pending_readback_confirmation_fails(
         "/commands/actions/start",
         headers=headers,
         json={
-            "request_id": "whole-graph-start-failed",
-            "command_id": "runtime.start",
-            "parameters": {"activate": True, "select_nodes": []},
+            "request_id": f"start-with-pending-{command_id}",
+            "command_id": command_id,
+            "parameters": {"activate": True, "select_nodes": [], "include_dependencies": False},
         },
     ).json()
 
-    assert response["accepted"] is False
-    assert "readback does not match" in response["message"]
-    assert (
-        "stop",
-        {"cleanup": True, "select_nodes": [], "include_dependencies": False},
-    ) in daemon.calls
+    assert response["accepted"] is True, response
+    assert ("start", {"activate": True, "select_nodes": [], "include_dependencies": False}) in daemon.calls
+    assert not any(call[0] == "stop" for call in daemon.calls)
+    assert "configuration_boot_confirmation" not in json.dumps(response)
 
 
 def test_partial_start_never_confirms_pending_boot():

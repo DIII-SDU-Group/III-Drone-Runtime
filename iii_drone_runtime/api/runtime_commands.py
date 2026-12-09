@@ -418,44 +418,19 @@ class RuntimeCommandHandlers:
         select_nodes: list[str],
         include_dependencies: bool,
     ) -> dict[str, Any]:
-        started = self.daemon_client.start(
+        """Start the stack, exactly as the local ``iii system start`` does.
+
+        A start never confirms pending boot-only values: a stack start keeps
+        every node's process, and a node reads a boot-only value only when its
+        process starts, so the nodes still hold the value they booted with.
+        The values stay pending until a cold restart of III
+        (``runtime.parameter_cold_restart``), which confirms them.
+        """
+        return self.daemon_client.start(
             activate=activate,
             select_nodes=select_nodes,
             include_dependencies=include_dependencies,
         )
-        if not activate or select_nodes or self.configuration_controller is None:
-            return started
-        try:
-            manifest = self.configuration_controller.manifest()
-        except Exception:
-            # Configuration is an optional runtime surface. Only a successfully
-            # read, explicitly pending state creates the confirmation boundary.
-            return started
-        if (
-            not manifest.status.configuration_server_available
-            or not manifest.status.pending_restart
-        ):
-            return started
-        try:
-            confirmation = (
-                self.configuration_controller.activate_pending_boot_parameters()
-            )
-            refreshed = self.configuration_controller.manifest()
-            if refreshed.status.pending_restart:
-                raise RuntimeError(
-                    "whole-graph start completed but boot parameters remain pending"
-                )
-        except Exception:
-            self.daemon_client.stop(
-                cleanup=True,
-                select_nodes=[],
-                include_dependencies=False,
-            )
-            raise
-        return {
-            **started,
-            "configuration_boot_confirmation": confirmation,
-        }
 
     def _parameter_cold_restart(self) -> dict[str, Any]:
         """Restart III cold so every process reads the pending boot-only values.
