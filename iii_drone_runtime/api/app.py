@@ -2425,6 +2425,7 @@ def create_app(
         profile=runtime_settings.profile,
         vehicle_state=lambda: vehicle_safety_state(runtime_px4_state.state()),
         event_log=event_log,
+        arming_holds=runtime_arming_holds,
     )
 
     @app.post("/cli/configuration/mirror/ack")

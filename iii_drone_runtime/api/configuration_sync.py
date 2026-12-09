@@ -14,11 +14,19 @@ landed. ``force`` proceeds only when that state is unknown or cannot be read;
 an aircraft reported armed or in flight is never overridden. Virtual profiles
 (``sim``, ``hil``) fly a simulated PX4 and are not gated. A mission or custom
 operation in progress refuses the write, as for every configuration write.
+
+Arming is held at III's arming authority (owner
+``runtime_api/configuration_sync``) from the moment the gate passes until
+the server's result, as for a GUI configuration write. The CLI's file write
+(no configuration server runs the profile) places the same hold through
+``POST /cli/configuration/sync-hold`` when an arming authority runs; a lease
+releases it if the CLI never does.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import threading
 import uuid
 from typing import Any, Callable
 
@@ -26,6 +34,7 @@ from fastapi import Body, FastAPI, HTTPException, status
 
 from iii_drone_contracts import EventSource
 
+from .arming_holds import RuntimeArmingHolds
 from .configuration import ConfigurationRuntimeController
 from .events import RuntimeEventLog
 from .safety import VehicleSafetyState
@@ -33,6 +42,12 @@ from .safety import VehicleSafetyState
 COMMAND_ID = "configuration.sync_defaults"
 REQUEST_SCHEMA = "iii.configuration-default-sync-request/v1"
 VIRTUAL_PROFILES = frozenset({"sim", "hil"})
+HOLD_NAME = "configuration_sync"
+SERVER_HOLD_REASON = "configuration default sync running"
+FILE_HOLD_REASON = "configuration default sync writing the living files"
+# A file write takes well under a second; a CLI that never releases its hold
+# does not block arming longer than this.
+FILE_HOLD_LEASE_S = 60.0
 
 
 @dataclass(frozen=True)
@@ -128,7 +143,45 @@ def register_configuration_sync_route(
     profile: str | None,
     vehicle_state: Callable[[], VehicleSafetyState],
     event_log: RuntimeEventLog,
+    arming_holds: RuntimeArmingHolds,
+    lease_s: float = FILE_HOLD_LEASE_S,
 ) -> None:
+    lease: dict[str, threading.Timer | None] = {"timer": None}
+    lease_lock = threading.Lock()
+
+    def end_lease() -> None:
+        with lease_lock:
+            timer, lease["timer"] = lease["timer"], None
+        if timer is not None:
+            timer.cancel()
+
+    @app.post("/cli/configuration/sync-hold")
+    def cli_configuration_sync_hold(body: dict = Body(default_factory=dict)) -> dict:
+        """Hold or release arming around ``iii config sync``'s file write.
+
+        Body: ``{"hold": true}`` or ``{"hold": false}``. Answers
+        ``{"authority": bool, "held": bool}``: with no arming authority
+        running (III shut down) nothing is held. A hold not released within
+        the lease (60 s) is released by the Runtime.
+        """
+
+        body = body if isinstance(body, dict) else {}
+        if not body.get("hold"):
+            end_lease()
+            arming_holds.release(HOLD_NAME)
+            return {"authority": arming_holds.authority() is not None, "held": False}
+        if arming_holds.authority() is None:
+            return {"authority": False, "held": False}
+        arming_holds.hold(HOLD_NAME, FILE_HOLD_REASON)
+        timer = threading.Timer(lease_s, lambda: arming_holds.release(HOLD_NAME))
+        timer.daemon = True
+        with lease_lock:
+            previous, lease["timer"] = lease["timer"], timer
+        if previous is not None:
+            previous.cancel()
+        timer.start()
+        return {"authority": True, "held": True}
+
     @app.post("/cli/configuration/sync-defaults")
     def cli_configuration_sync_defaults(body: dict = Body(default_factory=dict)) -> dict:
         """Write values into the living default set through the configuration server.
@@ -173,7 +226,8 @@ def register_configuration_sync_route(
         result: dict[str, Any] | None = None
         reason = found.reason if found is not None else None
         if found is None:
-            result = controller.sync_default_parameter_set(document)
+            with arming_holds.holding(HOLD_NAME, SERVER_HOLD_REASON):
+                result = controller.sync_default_parameter_set(document)
             if not result.get("ok"):
                 reason = str(result.get("reason") or "the configuration server refused the sync")
         event_log.record_command_decision(

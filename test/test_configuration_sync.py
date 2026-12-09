@@ -5,7 +5,11 @@ import json
 
 import pytest
 
+from fastapi.testclient import TestClient
+
 from iii_drone_runtime.api import configuration as configuration_module
+from iii_drone_runtime.api.app import RuntimeApiSettings, create_app
+from iii_drone_runtime.api.arming_holds import RuntimeArmingHolds
 from iii_drone_runtime.api.configuration import RosConfigurationServerAdapter
 from iii_drone_runtime.api.configuration_sync import vehicle_refusal
 from iii_drone_runtime.api.safety import VehicleSafetyState
@@ -15,6 +19,8 @@ from test_configuration_api import (
     _StoppedConfigurationServer,
     _client,
     _headers,
+    _mission_cache,
+    _operation_cache,
     _vehicle_provider,
 )
 
@@ -272,3 +278,151 @@ def test_ros_adapter_calls_the_default_sync_service_and_validates_the_result(mon
     )
     with pytest.raises(RuntimeError, match="fields are invalid"):
         adapter.sync_default_parameter_set(document)
+
+
+# --- The arming hold ------------------------------------------------------------------
+
+OWNER = "runtime_api/configuration_sync"
+
+
+def _holds(*, authority: bool) -> RuntimeArmingHolds:
+    holds = RuntimeArmingHolds(node_provider=lambda: None)
+    if authority:
+        holds.handle_status(
+            SimpleNamespace(px4_registered=True, px4_detail="", arming_denied=False, holds=[])
+        )
+    return holds
+
+
+def _held_client(adapter, holds, *, profile="real"):
+    return TestClient(
+        create_app(
+            settings=RuntimeApiSettings(
+                runtime_id="test-runtime",
+                runtime_name="Test Runtime",
+                lease_timeout_seconds=60.0,
+                profile=profile,
+            ),
+            mission_status=_mission_cache(),
+            operation_status=_operation_cache(),
+            configuration_adapter=adapter,
+            px4_state_provider=_vehicle_provider(),
+            arming_holds=holds,
+        )
+    )
+
+
+def test_arming_is_held_from_the_gate_until_the_servers_result():
+    adapter = _SyncingServer()
+    holds = _holds(authority=True)
+    seen = []
+    sync = adapter.sync_default_parameter_set
+
+    def observed(document):
+        seen.append(holds.wanted())
+        return sync(document)
+
+    adapter.sync_default_parameter_set = observed
+    client = _held_client(adapter, holds)
+
+    assert _sync(client).json()["result"]["ok"] is True
+    assert seen == [{OWNER: "configuration default sync running"}]
+    assert OWNER not in holds.wanted()
+
+
+def test_a_refused_gate_places_no_hold():
+    adapter = _SyncingServer()
+    holds = _holds(authority=True)
+    placed = []
+    original = holds.hold
+    holds.hold = lambda name, reason: (placed.append(name), original(name, reason))
+    client = TestClient(
+        create_app(
+            settings=RuntimeApiSettings(
+                runtime_id="t", runtime_name="t", lease_timeout_seconds=60.0, profile="real"
+            ),
+            mission_status=_mission_cache(),
+            operation_status=_operation_cache(),
+            configuration_adapter=adapter,
+            px4_state_provider=_vehicle_provider(armed=True),
+            arming_holds=holds,
+        )
+    )
+
+    body = _sync(client, force=True).json()
+
+    assert body["accepted"] is False
+    assert "configuration_sync" not in placed and adapter.synced == []
+
+
+def test_the_hold_is_released_when_the_server_fails():
+    adapter = _SyncingServer()
+    holds = _holds(authority=True)
+
+    def fail(document):
+        raise RuntimeError("server crashed")
+
+    adapter.sync_default_parameter_set = fail
+    client = _held_client(adapter, holds)
+
+    try:
+        _sync(client)
+    except RuntimeError:
+        pass
+    assert OWNER not in holds.wanted()
+
+
+def test_the_file_write_hold_is_placed_and_released_when_an_authority_runs():
+    holds = _holds(authority=True)
+    client = _held_client(_SyncingServer(), holds)
+
+    held = client.post("/cli/configuration/sync-hold", json={"hold": True}).json()
+    assert held == {"authority": True, "held": True}
+    assert holds.wanted() == {OWNER: "configuration default sync writing the living files"}
+
+    released = client.post("/cli/configuration/sync-hold", json={"hold": False}).json()
+    assert released["held"] is False and OWNER not in holds.wanted()
+
+
+def test_without_an_authority_the_file_write_holds_nothing():
+    holds = _holds(authority=False)
+    client = _held_client(_SyncingServer(), holds)
+
+    assert client.post("/cli/configuration/sync-hold", json={"hold": True}).json() == {
+        "authority": False,
+        "held": False,
+    }
+    assert holds.wanted() == {}
+
+
+def test_a_file_write_hold_the_cli_never_releases_ends_with_its_lease():
+    import threading
+
+    from fastapi import FastAPI
+
+    from iii_drone_runtime.api.configuration_sync import register_configuration_sync_route
+    from iii_drone_runtime.api.events import RuntimeEventLog
+
+    holds = _holds(authority=True)
+    released = threading.Event()
+    original = holds.release
+
+    def release(name):
+        original(name)
+        released.set()
+
+    holds.release = release
+    app = FastAPI()
+    register_configuration_sync_route(
+        app,
+        controller=SimpleNamespace(),
+        profile="real",
+        vehicle_state=lambda: None,
+        event_log=RuntimeEventLog(),
+        arming_holds=holds,
+        lease_s=0.05,
+    )
+
+    assert TestClient(app).post("/cli/configuration/sync-hold", json={"hold": True}).json()["held"]
+    assert released.wait(2.0)
+    assert OWNER not in holds.wanted()
