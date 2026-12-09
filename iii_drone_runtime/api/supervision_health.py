@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from iii_drone_contracts import SystemDomainState
 from iii_drone_contracts.envelopes import Freshness, SourceAvailability
 from rclpy.qos import DurabilityPolicy, QoSProfile
@@ -14,7 +16,9 @@ SUPERVISION_HEALTH_TOPIC = "/supervision/system_health"
 # operator subsystem aggregates the ones present in the current profile (an
 # entry with the operator id itself also counts).
 OPERATOR_SUBSYSTEM_MEMBERS = {
-    "perception": ("perception", "hough_transformer", "pl_dir_computer", "pl_mapper", "mmwave", "cable_camera"),
+    "perception": (
+        "perception", "hough_transformer", "pl_dir_computer", "pl_mapper", "mmwave", "cable_camera", "sim_assets",
+    ),
     "control": ("control", "maneuver_controller", "trajectory_generator", "tf", "micro_ros_agent"),
     "mission": (
         "mission",
@@ -28,6 +32,15 @@ OPERATOR_SUBSYSTEM_MEMBERS = {
     "supervision": ("supervision", "arming_authority"),
 }
 REQUIRED_OPERATOR_SUBSYSTEMS = tuple(OPERATOR_SUBSYSTEM_MEMBERS)
+# The supervised entities that provide each mission capability (the
+# ``capability`` of the entities in iii_drone_supervision's system_spec, in
+# every profile): a mission refused for a missing capability names why they
+# are down (automatic recovery, its attempt, the wrapper's reason).
+CAPABILITY_MEMBERS = {
+    "perception": tuple(member for member in OPERATOR_SUBSYSTEM_MEMBERS["perception"] if member != "perception"),
+    "payload": ("charger_gripper",),
+    "overview": ("powerline_overview_provider", "pylon_overview_provider"),
+}
 # SubsystemHealthStatus codes, by severity.
 STATUS_UNKNOWN, STATUS_OK, STATUS_DEGRADED, STATUS_UNAVAILABLE, STATUS_ERROR = range(5)
 
@@ -115,6 +128,37 @@ class SupervisionHealthCache:
             booted=getattr(message, "runtime_booted", None),
             active=getattr(message, "system_active", None),
         )
+
+    def capability_reasons(self, capabilities) -> list[str]:
+        """Why the supervised entities of these capabilities are not ready:
+        ``["cable_camera: recovering: topic ... silent 3.4 s (limit 2 s), pid 9 alive;
+        automatic recovery attempt 2 of 5 in 4 s"]`` (empty without a health sample)."""
+        message = self._latest_message
+        if message is None:
+            return []
+        by_id = {
+            getattr(subsystem, "subsystem_id", ""): subsystem
+            for subsystem in getattr(message, "subsystems", [])
+        }
+        reasons: list[str] = []
+        for capability in capabilities:
+            for member in CAPABILITY_MEMBERS.get(str(capability), ()):
+                subsystem = by_id.get(member)
+                if subsystem is None or getattr(subsystem, "ready", False):
+                    continue
+                reason = getattr(subsystem, "reason", "") or "not ready"
+                text = f"{member}: {reason}"
+                if text not in reasons:
+                    reasons.append(text)
+        return reasons
+
+    def capability_reasons_in(self, text: str) -> list[str]:
+        """capability_reasons() of the capabilities a refusal names ("needs perception, ...")."""
+        named = [
+            capability for capability in CAPABILITY_MEMBERS
+            if re.search(rf"\b{capability}\b", text or "")
+        ]
+        return self.capability_reasons(named) if named else []
 
     def subsystem_health(self, required_subsystems: tuple[str, ...] = REQUIRED_OPERATOR_SUBSYSTEMS) -> list[dict]:
         message = self._latest_message
