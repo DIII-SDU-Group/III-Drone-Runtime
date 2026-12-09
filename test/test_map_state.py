@@ -468,3 +468,22 @@ def test_runtime_map_endpoint_returns_aggregated_contract_state():
     payload = response.json()
     assert payload["drone_pose"]["position"]["x"] == 3.0
     assert payload["drone_pose"]["altitude_m"] == 5.0
+
+
+def test_map_shows_no_live_lines_while_the_mapper_holds_them():
+    aggregator = RuntimeMapAggregator()
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    aggregator.handle_combined_drone_awareness(_awareness(1.0, 2.0, 3.0), now=now)
+
+    measured = _powerline(_line(1, 10.0, 11.0, 12.0))
+    measured.estimate = 1
+    aggregator.handle_live_powerline(measured, now=now)
+    assert [c.conductor_id for c in aggregator.state(now=now, force=True).live_conductors] == ["1"]
+
+    # Frozen (3) lines are fixed relative to the drone and would move with
+    # it; predicted (2) and stopped (4) ones are no detection either.
+    for estimate in (3, 2, 4):
+        held = _powerline(_line(1, 10.0, 11.0, 12.0))
+        held.estimate = estimate
+        aggregator.handle_live_powerline(held, now=now)
+        assert aggregator.state(now=now, force=True).live_conductors == []

@@ -292,6 +292,9 @@ class PerceptionStatusCache:
         self._last_stored_overview_update_at: datetime | None = None
         self._last_pylon_update_at: datetime | None = None
         self._last_live_powerline_sample_at: datetime | None = None
+        # The PL mapper's estimate of the newest live lines (Powerline.estimate).
+        self._live_powerline_estimate: str = "unspecified"
+        self._last_live_measurement_at: datetime | None = None
         self._live_powerline_publisher_available = False
 
     def subscribe(self, node: Any) -> list[Any]:
@@ -398,6 +401,8 @@ class PerceptionStatusCache:
 
     def handle_live_powerline(self, message: Any) -> None:
         now = _utc_now()
+        self._live_powerline_estimate = powerline_estimate_label(message)
+        self._last_live_measurement_at = _ros_stamp_to_datetime(getattr(message, "last_measurement_stamp", None))
         self._live_powerline_line_count = len(list(getattr(message, "lines", [])))
         self._last_live_powerline_sample_at = now
         self._last_powerline_update_at = now
@@ -442,6 +447,8 @@ class PerceptionStatusCache:
             reasons.append(
                 f"at least {self.minimum_capture_line_count} live powerline lines are required"
             )
+        if self._live_powerline_estimate in HELD_POWERLINE_ESTIMATES:
+            reasons.append(f"live powerline lines are {self._live_powerline_estimate}, not measured")
         mapper_state = (self._pl_mapper_state or "").strip().lower()
         if not any(label in mapper_state for label in ("running", "active", "started")):
             reasons.append("PL mapper is not actively producing an overview")
@@ -491,6 +498,9 @@ class PerceptionStatusCache:
                 }
             )
         live_status = "available" if self._live_powerline_line_count else ("running" if self._live_powerline_publisher_available else "unknown")
+        if self._live_powerline_line_count and self._live_powerline_estimate in HELD_POWERLINE_ESTIMATES:
+            # Lines the mapper holds (paused, frozen) are not a current detection.
+            live_status = f"held ({self._live_powerline_estimate})"
         latest = {
             "stored_overview_status": self._stored_overview_status or "Unknown",
             "stored_pylon_status": self._stored_pylon_status or "Unknown",
@@ -498,6 +508,10 @@ class PerceptionStatusCache:
             "mission_overview_rejections": self.mission_overview_rejections(),
             "live_powerline_line_count": self._live_powerline_line_count,
             "live_perception_status": live_status,
+            "live_powerline_estimate": self._live_powerline_estimate,
+            "last_live_measurement_at": self._last_live_measurement_at.isoformat()
+            if self._last_live_measurement_at
+            else None,
             "live_powerline_publisher_available": self._live_powerline_publisher_available,
             "last_live_powerline_sample_at": self._last_live_powerline_sample_at.isoformat()
             if self._last_live_powerline_sample_at
@@ -613,11 +627,16 @@ class PerceptionCommandHandlers:
                     flight_id=self._flight_id(),
                 )
                 if result.get("success"):
-                    freeze = self.pl_mapper_service.command("freeze")
-                    result["mapper_freeze"] = freeze
-                    if not freeze.get("success", False):
+                    # The overview is stored; the live lines are not needed
+                    # any more. Freezing held them fixed relative to the drone
+                    # (meaningful only on the cable) and kept them published
+                    # as if current while the aircraft flew on (2026-12-08,
+                    # 23 minutes). A mission or the operator starts it again.
+                    stop = self.pl_mapper_service.command("stop")
+                    result["mapper_stop"] = stop
+                    if not stop.get("success", False):
                         result["success"] = False
-                        result["message"] = "overview persisted but mapper freeze failed"
+                        result["message"] = "overview persisted but the PL mapper did not stop"
             elif request.command_id == CommandId.PYLON_CAPTURE_CURRENT.value:
                 result = self.pylon_service.capture_current(
                     pylon_id=int(request.parameters.get("pylon_id", 0)),
@@ -804,6 +823,21 @@ def _point3(value: Any) -> Point3:
         y=float(getattr(value, "y", 0.0)),
         z=float(getattr(value, "z", 0.0)),
     )
+
+
+# Powerline.estimate (iii_drone_interfaces): what the PL mapper's lines are.
+POWERLINE_ESTIMATE_LABELS = {0: "unspecified", 1: "measured", 2: "predicted", 3: "frozen", 4: "none"}
+# Lines the mapper did not measure: no current detection.
+HELD_POWERLINE_ESTIMATES = frozenset({"predicted", "frozen", "none"})
+
+
+def powerline_estimate_label(message: Any) -> str:
+    """The estimate of a Powerline message; "unspecified" for publishers and recordings without the field."""
+    value = getattr(message, "estimate", 0)
+    try:
+        return POWERLINE_ESTIMATE_LABELS.get(int(value), f"unknown ({int(value)})")
+    except (TypeError, ValueError):
+        return "unspecified"
 
 
 def _powerline_geometry(message: Any) -> PowerlineGeometry:

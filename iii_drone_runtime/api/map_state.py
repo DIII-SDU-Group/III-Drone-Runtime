@@ -27,9 +27,18 @@ from iii_drone_contracts.envelopes import Freshness, SourceAvailability
 
 from ..ros_sampling import create_batched_subscription, create_periodic, create_sampled_subscription
 from ..ros_services import create_reentrant_client
+from .perception import HELD_POWERLINE_ESTIMATES, powerline_estimate_label
 
 from iii_drone_runtime.geometry import Quaternion, quaternion_multiply, quaternion_to_euler
 
+
+class _NoLiveLines:
+    """A live Powerline without lines (the mapper holds its lines)."""
+
+    lines: tuple[Any, ...] = ()
+
+
+_NO_LIVE_LINES = _NoLiveLines()
 
 STORED_POWERLINE_OVERVIEW_SERVICE = "/mission/powerline_overview_provider/get_powerline_overview"
 
@@ -250,6 +259,10 @@ class RuntimeMapAggregator:
     def handle_live_powerline(self, message: Any, *, now: datetime | None = None) -> None:
         timestamp = now or _message_time(message) or _utc_now()
         self._live_powerline_publisher_available = True
+        if powerline_estimate_label(message) in HELD_POWERLINE_ESTIMATES:
+            # Lines the PL mapper holds (paused, frozen, stopped) are no
+            # current detection; frozen ones would move with the aircraft.
+            message = _NO_LIVE_LINES
         self._set_powerline(message, source="live_perception", timestamp=timestamp)
 
     def handle_stored_powerline(self, message: Any, *, now: datetime | None = None) -> None:

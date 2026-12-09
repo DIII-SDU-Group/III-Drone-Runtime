@@ -328,7 +328,9 @@ def test_powerline_overview_update_uses_typed_service_adapter():
 
     assert response.json()["accepted"] is True
     assert overview_service.requests == [7]
-    assert pl_service.commands == [("freeze", False)]
+    # The stored overview no longer needs the live lines: the mapper stops
+    # (a freeze kept drone-fixed lines published while the aircraft flew on).
+    assert pl_service.commands == [("stop", False)]
 
 
 def test_powerline_overview_readiness_rejection_is_retryable():
@@ -702,3 +704,31 @@ def test_cli_overviews_reports_capture_records_and_reasons():
     assert body["powerline"]["world_origin"]["ref_timestamp_us"] == 5_000_000
     assert body["capture_max_age_s"] == 43200.0
     assert isinstance(body["mission_overview_rejections"], list)
+
+
+def test_held_live_lines_are_not_a_current_detection():
+    # Powerline.estimate: 1 measured, 2 predicted (paused), 3 frozen.
+    cache = _perception_status()
+    stamp = SimpleNamespace(sec=1796741287, nanosec=0)
+    cache.handle_live_powerline(
+        SimpleNamespace(lines=[object()] * 4, estimate=1, last_measurement_stamp=stamp)
+    )
+    measured = cache.powerline_state()
+    assert measured.live_perception_status == "available"
+    assert measured.latest["live_powerline_estimate"] == "measured"
+    assert measured.latest["last_live_measurement_at"].startswith("2026-12-08T14:48:07")
+    assert not any("not measured" in reason for reason in cache.powerline_capture_rejections())
+
+    for estimate, label in ((3, "frozen"), (2, "predicted")):
+        cache.handle_live_powerline(
+            SimpleNamespace(lines=[object()] * 4, estimate=estimate, last_measurement_stamp=stamp)
+        )
+        held = cache.powerline_state()
+        assert held.live_perception_status == f"held ({label})"
+        assert held.latest["live_powerline_estimate"] == label
+        assert f"live powerline lines are {label}, not measured" in cache.powerline_capture_rejections()
+
+    # Publishers and recordings without the field are taken as they come.
+    cache.handle_live_powerline(SimpleNamespace(lines=[object()] * 4))
+    assert cache.powerline_state().live_perception_status == "available"
+    assert cache.powerline_state().latest["live_powerline_estimate"] == "unspecified"
