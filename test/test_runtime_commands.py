@@ -465,68 +465,85 @@ def test_partial_start_never_confirms_pending_boot():
     assert response["accepted"] is True
 
 
-def test_parameter_cold_restart_excludes_configuration_server_and_confirms_pending_cleared():
-    class _ParameterRestartDaemon(_FakeDaemonClient):
-        def status(self):
-            self.calls.append(("status",))
-            return {
-                "booted": True,
-                "active": True,
-                "managed_nodes": {
-                    "configuration_server": "active",
-                    "mission_executor": "active",
-                    "flight_maneuver_executor": "active",
-                },
-                "services": {},
-            }
+class _PendingConfigurationAdapter:
+    def __init__(self, daemon):
+        self.pending = True
+        self.daemon = daemon
 
-    class _ConfigurationAdapter:
-        def __init__(self, daemon):
-            self.pending = True
-            self.daemon = daemon
+    def activate_pending_boot_parameters(self):
+        # Confirmed only from the graph the cold restart booted.
+        assert any(call[0] == "restart" for call in self.daemon.calls)
+        self.pending = False
+        return {
+            "success": True,
+            "activated_parameter_names": ["/control/immutable_name"],
+        }
 
-        def activate_pending_boot_parameters(self):
-            assert any(call[0] == "start" for call in self.daemon.calls)
-            self.pending = False
-            return {
-                "success": True,
-                "activated_parameter_names": ["/control/immutable_name"],
-            }
-
-        def manifest(self):
-            return ConfigurationManifest(
-                status=ConfigurationStatus(
-                    configuration_server_available=True,
-                    pending_restart=self.pending,
-                )
+    def manifest(self):
+        return ConfigurationManifest(
+            status=ConfigurationStatus(
+                configuration_server_available=True,
+                pending_restart=self.pending,
             )
+        )
 
-    daemon = _ParameterRestartDaemon()
-    client = _client(daemon, configuration_adapter=_ConfigurationAdapter(daemon))
-    headers = _headers(client)
 
-    response = client.post(
+def _parameter_cold_restart(client):
+    return client.post(
         "/commands/actions/start",
-        headers=headers,
+        headers=_headers(client),
         json={
             "request_id": "parameter-cold-restart",
             "command_id": "runtime.parameter_cold_restart",
         },
     ).json()
 
+
+def test_parameter_cold_restart_restarts_iii_cold_and_confirms_the_pending_values():
+    # Boot-only values are read only when a process starts, from the active
+    # set resolved at the boot: a cold full restart (shutdown and boot, the
+    # flight continuing, then a start), not a lifecycle stop/start.
+    daemon = _FakeDaemonClient()
+    client = _client(daemon, configuration_adapter=_PendingConfigurationAdapter(daemon))
+
+    response = _parameter_cold_restart(client)
+
     assert response["accepted"] is True
-    stop_call = next(call for call in daemon.calls if call[0] == "stop")
-    start_call = next(call for call in daemon.calls if call[0] == "start")
-    assert stop_call[1]["select_nodes"] == [
-        "flight_maneuver_executor",
-        "mission_executor",
-    ]
-    assert start_call[1]["select_nodes"] == [
-        "flight_maneuver_executor",
-        "mission_executor",
-    ]
-    assert "configuration_server" not in response["result"]["daemon"]["restarted_nodes"]
-    assert response["result"]["daemon"]["confirmed_pending_restart"] is False
+    assert ("restart", {"cold": True, "select_nodes": [], "include_dependencies": False}) in daemon.calls
+    assert not any(call[0] in {"stop", "start", "shutdown", "boot"} for call in daemon.calls)
+    result = response["result"]["daemon"]
+    assert result["activation"]["activated_parameter_names"] == ["/control/immutable_name"]
+    assert result["confirmed_pending_restart"] is False
+
+
+def test_parameter_cold_restart_stops_the_stack_when_the_values_are_not_confirmed():
+    class _Unconfirmed(_PendingConfigurationAdapter):
+        def activate_pending_boot_parameters(self):
+            raise RuntimeError("fresh runtime readback does not match pending boot values")
+
+    daemon = _FakeDaemonClient()
+    client = _client(daemon, configuration_adapter=_Unconfirmed(daemon))
+
+    response = _parameter_cold_restart(client)
+
+    assert response["accepted"] is False
+    assert "readback does not match" in response["message"]
+    assert ("stop", {"cleanup": True, "select_nodes": [], "include_dependencies": False}) in daemon.calls
+
+
+def test_parameter_cold_restart_reports_a_failed_restart():
+    class _FailingRestart(_FakeDaemonClient):
+        def restart(self, **kwargs):
+            self.calls.append(("restart", kwargs))
+            return {"success": False, "error": "System boot failed during cold full restart."}
+
+    daemon = _FailingRestart()
+    client = _client(daemon, configuration_adapter=_PendingConfigurationAdapter(daemon))
+
+    response = _parameter_cold_restart(client)
+
+    assert response["accepted"] is False
+    assert "System boot failed" in response["message"]
 
 
 # -- stop reasons, lifecycle notes and the daemon's PX4 log refusal ----------------

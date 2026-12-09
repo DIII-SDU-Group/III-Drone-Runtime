@@ -1376,6 +1376,51 @@ class ConfigurationRuntimeController:
         return manifest
 
 
+# The configuration server's per-parameter message for a runtime-changeable
+# value no running node declares (iii_drone_configuration.tuning
+# NOT_RUNNING_MESSAGE): persisted, and taken by its node when it starts.
+NOT_RUNNING_RESULT_PREFIX = "persisted; no running node declares it"
+
+
+def _named(names: list[str], limit: int = 3) -> str:
+    shown = ", ".join(names[:limit])
+    return shown + (f" and {len(names) - limit} more" if len(names) > limit else "")
+
+
+def apply_summary(response: ConfigurationApplyResponse) -> str:
+    """What an accepted Apply did, for the operator: which values are live now,
+    which are saved for a node that is not running (the stack is stopped) and
+    which are boot-only and wait for III's restart (a node reads them only when
+    its process starts)."""
+
+    live: list[str] = []
+    not_running: list[str] = []
+    boot_only: list[str] = []
+    for item in response.results:
+        if not item.success:
+            continue
+        if item.restart_required != RestartRequired.NONE:
+            boot_only.append(item.name)
+        elif (item.message or "").startswith(NOT_RUNNING_RESULT_PREFIX):
+            not_running.append(item.name)
+        else:
+            live.append(item.name)
+    parts: list[str] = []
+    if live:
+        parts.append(f"{len(live)} applied live")
+    if not_running:
+        parts.append(
+            f"{len(not_running)} saved and taken when their node starts "
+            f"(no running node declares {_named(not_running)})"
+        )
+    if boot_only:
+        parts.append(
+            f"{len(boot_only)} boot-only saved, pending until III restarts "
+            f"({_named(boot_only)})"
+        )
+    return "; ".join(parts) or "nothing was changed"
+
+
 class ConfigurationCommandHandlers:
     def __init__(
         self, *, controller: ConfigurationRuntimeController, event_log: RuntimeEventLog
@@ -1432,7 +1477,9 @@ class ConfigurationCommandHandlers:
                         result.model_dump(mode="json"),
                     )
                 return self._ok(
-                    request, {"configuration": result.model_dump(mode="json")}
+                    request,
+                    {"configuration": result.model_dump(mode="json")},
+                    message=apply_summary(result),
                 )
             if request.command_id == CommandId.CONFIGURATION_SAVE_SNAPSHOT.value:
                 result = self.controller.save_snapshot(
@@ -1486,13 +1533,18 @@ class ConfigurationCommandHandlers:
         return self._ok(request, {"configuration": result.model_dump(mode="json")})
 
     def _ok(
-        self, request: CommandRequest, result: dict[str, Any]
+        self,
+        request: CommandRequest,
+        result: dict[str, Any],
+        *,
+        message: str | None = None,
     ) -> ActionStartResponse:
         return ActionStartResponse(
             request_id=request.request_id,
             command_id=request.command_id,
             accepted=True,
             started=False,
+            message=message,
             result=result,
         )
 

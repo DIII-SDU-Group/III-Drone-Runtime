@@ -1351,3 +1351,57 @@ def test_configuration_state_answers_503_while_the_server_is_unreachable():
     response = client.get("/cli/configuration/state", headers=_headers(client))
     assert response.status_code == 503
     assert "configuration server service unavailable" in response.json()["detail"]
+
+
+def _apply_result(name, message, restart=RestartRequired.NONE):
+    return ParameterApplyResult(
+        node_id="controller", name=name, success=True, message=message, restart_required=restart
+    )
+
+
+def test_an_apply_answer_says_which_values_wait_for_their_node_because_none_runs():
+    # The configuration server runs while the stack is stopped: a value no
+    # running node declares is persisted and set on its node when it starts.
+    not_running = "persisted; no running node declares it, so its node takes it when it starts"
+    response = ConfigurationApplyResponse(
+        ok=True,
+        results=[
+            _apply_result("/control/gains/p", "applied, read back, and persisted"),
+            _apply_result("/control/gains/i", not_running),
+            _apply_result("/control/mode", not_running),
+            _apply_result("/control/dt", "persisted; boot-only ...", RestartRequired.RUNTIME),
+        ],
+    )
+
+    assert configuration_module.apply_summary(response) == (
+        "1 applied live; 2 saved and taken when their node starts (no running node declares "
+        "/control/gains/i, /control/mode); 1 boot-only saved, pending until III restarts "
+        "(/control/dt)"
+    )
+    assert configuration_module.apply_summary(ConfigurationApplyResponse(ok=True, results=[])) == (
+        "nothing was changed"
+    )
+
+    adapter = _FakeConfigurationServer()
+    adapter.apply = lambda request: response
+    client = _client(adapter)
+    answer = client.post(
+        "/commands/actions/start",
+        headers=_headers(client),
+        json={
+            "request_id": "config-apply-stopped",
+            "command_id": CommandId.CONFIGURATION_APPLY.value,
+            "parameters": {
+                "edits": [{"node_id": "controller", "name": "/control/gains/i", "value": 0.4}]
+            },
+        },
+    ).json()
+    assert answer["accepted"] is True
+    assert "saved and taken when their node starts" in answer["message"]
+
+
+def test_the_runtime_recognizes_the_servers_not_running_message():
+    configuration_tuning = pytest.importorskip("iii_drone_configuration.tuning")
+    assert configuration_tuning.NOT_RUNNING_MESSAGE.startswith(
+        configuration_module.NOT_RUNNING_RESULT_PREFIX
+    )

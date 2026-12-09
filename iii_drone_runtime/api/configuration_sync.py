@@ -4,7 +4,7 @@ The CLI on the runtime host writes the tracked default's values into the
 living default set of the profile the configuration server runs. The write
 goes through the server's durable batch (``sync_default_parameter_set``), as a
 GUI Apply does: runtime-changeable values are applied live and read back,
-boot-only values are persisted and stay pending until their node starts, the
+boot-only values are persisted and stay pending until III restarts, the
 replaced default is saved as ``snapshots/pre_sync_<UTC>.yaml`` and the default
 set is selected, all in one transaction that is compensated on failure.
 

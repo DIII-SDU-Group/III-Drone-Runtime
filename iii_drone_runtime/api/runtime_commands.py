@@ -458,6 +458,24 @@ class RuntimeCommandHandlers:
         }
 
     def _parameter_cold_restart(self) -> dict[str, Any]:
+        """Restart III cold so every process reads the pending boot-only values.
+
+        A boot-only value (``constant``: restart scope ``runtime``;
+        ``static``: ``node``) is read only when a node's process starts, from
+        the active parameter set resolved when III booted: a lifecycle stop
+        and start keeps every parameter a node declared, and a respawned
+        process reuses the parameter file of its boot. So the command is a
+        cold full restart of III (the daemon's ``restart --cold`` without
+        ``--select-nodes``: shutdown and boot, the open flight continues,
+        then a whole start), after which every managed node runs from the
+        active set and the configuration server confirms the pending values
+        from a fresh readback of the whole graph. The configuration server is
+        a boot-level entity and is restarted with the boot like the DDS agent
+        and the arming authority; its journal session and revision continue
+        across the restart. The stack runs afterwards, also when it was
+        stopped. Gated like every constant write: the aircraft disarmed and
+        landed, no mission or custom operation.
+        """
         if self.configuration_controller is None:
             raise RuntimeError("configuration controller is unavailable")
         manifest = self.configuration_controller.manifest()
@@ -469,49 +487,36 @@ class RuntimeCommandHandlers:
         if not permission.allowed:
             raise RuntimeError("; ".join(permission.reasons))
         status = self.daemon_client.status()
-        managed = status.get("managed_nodes") or self.daemon_client.list_nodes()
-        node_ids = list(managed.keys()) if isinstance(managed, dict) else list(managed)
-        restart_nodes = sorted(
-            node_id
-            for node_id in node_ids
-            if str(node_id).strip("/").split("/")[-1] != "configuration_server"
-        )
-        if not restart_nodes:
-            raise RuntimeError(
-                "no managed nodes are available for parameter cold restart"
-            )
+        if not status.get("booted", True):
+            raise RuntimeError("III is not booted")
 
-        stopped = self.daemon_client.stop(
-            cleanup=True,
-            select_nodes=restart_nodes,
+        restarted = self.daemon_client.restart(
+            cold=True,
+            select_nodes=[],
             include_dependencies=False,
         )
-        started = self.daemon_client.start(
-            activate=True,
-            select_nodes=restart_nodes,
-            include_dependencies=False,
-        )
+        if isinstance(restarted, dict) and restarted.get("success") is False:
+            raise RuntimeError(
+                str(restarted.get("error") or "the cold restart of III did not complete")
+            )
         try:
             activated = self.configuration_controller.activate_pending_boot_parameters()
         except Exception:
             self.daemon_client.stop(
                 cleanup=True,
-                select_nodes=restart_nodes,
+                select_nodes=[],
                 include_dependencies=False,
             )
             raise
         manifest = self.configuration_controller.manifest()
         if manifest.status.pending_restart:
             raise RuntimeError(
-                "managed nodes restarted but boot parameters remain pending"
+                "III restarted but boot parameters remain pending"
             )
         return {
             "success": True,
-            "excluded_nodes": ["configuration_server"],
-            "restarted_nodes": restart_nodes,
-            "stop": stopped,
+            "cold_restart": restarted,
             "activation": activated,
-            "start": started,
             "confirmed_pending_restart": False,
         }
 
