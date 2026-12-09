@@ -41,7 +41,8 @@ def test_without_a_sampler_the_subscription_is_plain():
 def ros():
     rclpy = pytest.importorskip("rclpy")
     context = rclpy.context.Context()
-    rclpy.init(context=context, domain_id=87)
+    # The session's own coordinated domain (conftest), not a fixed one.
+    rclpy.init(context=context)
     nodes = []
     samplers = []
 
