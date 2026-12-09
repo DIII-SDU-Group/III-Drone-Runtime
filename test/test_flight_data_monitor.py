@@ -11,6 +11,7 @@ from iii_drone_runtime.api.flight_data import FlightTree
 from iii_drone_runtime.api.flight_data_monitor import FlightDataMonitor, format_eta, px4_log_download_message
 from iii_drone_runtime.api.px4_adapter import PersistentPx4CommandAdapter
 
+from arming_fakes import arming_holds as fake_arming_holds
 from flight_data_fakes import DaemonFlightData, blocking_px4_log, daemon_flight_data, flight_data_monitor
 from test_px4_adapter import _FakeSystem
 
@@ -152,6 +153,7 @@ def test_the_baseline_apply_and_its_reboot_wait_for_the_newest_px4_log():
         flight_data_monitor=flight_data_monitor(reader=reader),
         px4_parameter_baseline=baseline,
         px4_state_provider=SimpleNamespace(state=_vehicle, dangerous_command_rejection_reason=lambda: None),
+        arming_holds=fake_arming_holds(),
     )
     client = TestClient(app)
 
@@ -163,6 +165,24 @@ def test_the_baseline_apply_and_its_reboot_wait_for_the_newest_px4_log():
     app.state.flight_data.refresh()
     accepted = client.post("/cli/px4/parameter-baseline/apply").json()
     assert accepted["accepted"] is True and baseline.applied == 1
+
+
+def test_the_baseline_apply_writes_nothing_without_a_reachable_arming_authority():
+    """PX4 parameters are never written unheld: an unreachable authority refuses the apply."""
+    reader = DaemonFlightData(daemon_flight_data())
+    baseline = _Baseline()
+    holds = fake_arming_holds(reachable=False)
+    app = create_app(
+        settings=RuntimeApiSettings(runtime_id="t", runtime_name="T", profile="opti_track"),
+        flight_data_monitor=flight_data_monitor(reader=reader),
+        px4_parameter_baseline=baseline,
+        px4_state_provider=SimpleNamespace(state=_vehicle, dangerous_command_rejection_reason=lambda: None),
+        arming_holds=holds,
+    )
+    refused = TestClient(app).post("/cli/px4/parameter-baseline/apply").json()
+    assert refused["accepted"] is False
+    assert refused["message"].startswith("arming cannot be held for PX4 parameter baseline being written")
+    assert baseline.applied == 0 and holds.wanted() == {}
 
 
 def test_flight_commands_are_never_blocked_by_a_px4_log_download():

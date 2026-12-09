@@ -1,3 +1,4 @@
+import uuid
 from types import SimpleNamespace
 import hashlib
 import json
@@ -962,15 +963,49 @@ def test_every_schema_type_maps_to_its_manifest_value_type(schema_type, value, e
     assert parameter.current_value == value
 
 
+def _apply(client, headers, body, *, request_id=None, operator_id=None):
+    """configuration.apply through the dispatcher (the GUI's path); the apply response."""
+    parameters = {key: value for key, value in body.items() if key not in ("request_id", "operator_id")}
+    response = client.post(
+        "/commands/actions/start",
+        headers=headers,
+        json={
+            "request_id": request_id or body.get("request_id") or f"apply-{uuid.uuid4().hex}",
+            "command_id": CommandId.CONFIGURATION_APPLY.value,
+            "client_label": operator_id or body.get("operator_id") or "operator",
+            "parameters": parameters,
+        },
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    result = payload.get("result") or {}
+    return result.get("configuration", result)
+
+
+def _load(client, headers, snapshot_id):
+    """configuration.snapshot.load through the dispatcher; the snapshot response."""
+    payload = client.post(
+        "/commands/actions/start",
+        headers=headers,
+        json={
+            "request_id": f"load-{uuid.uuid4().hex}",
+            "command_id": CommandId.CONFIGURATION_LOAD_SNAPSHOT.value,
+            "parameters": {"snapshot_id": snapshot_id},
+        },
+    ).json()
+    result = payload.get("result") or {}
+    return result.get("configuration", result)
+
+
 def test_configuration_apply_returns_per_parameter_results_and_unsaved_state():
     adapter = _FakeConfigurationServer()
     client = _client(adapter)
     headers = _headers(client)
 
-    response = client.post(
-        "/configuration/apply",
-        headers=headers,
-        json={
+    payload = _apply(
+        client,
+        headers,
+        {
             "edits": [
                 {"node_id": "controller", "name": "/control/gains/p", "value": 1.7},
                 {
@@ -983,7 +1018,6 @@ def test_configuration_apply_returns_per_parameter_results_and_unsaved_state():
     )
     status = client.get("/configuration/status", headers=headers).json()
 
-    payload = response.json()
     assert payload["ok"] is True
     assert payload["results"][0]["success"] is True
     assert payload["results"][1]["success"] is True
@@ -1000,10 +1034,10 @@ def test_committed_revision_is_published_once_with_authoritative_full_state():
     client = _client(adapter)
     headers = _headers(client)
 
-    response = client.post(
-        "/configuration/apply",
-        headers=headers,
-        json={
+    response = _apply(
+        client,
+        headers,
+        {
             "request_id": "revision-event-1",
             "expected_revision": 0,
             "operator_id": "operator-test",
@@ -1018,7 +1052,7 @@ def test_committed_revision_is_published_once_with_authoritative_full_state():
     ]
     state_value = client.get("/configuration/status", headers=headers).json()
 
-    assert response.status_code == 200
+    assert response["ok"] is True
     assert len(revisions) == 1
     assert revisions[0]["details"] == {
         "schema": "iii.configuration-revision-event/v1",
@@ -1140,11 +1174,7 @@ def test_configuration_snapshot_operations_use_server_adapter():
         headers=headers,
         json={"label": "operator_tuned"},
     )
-    loaded = client.post(
-        "/configuration/snapshots/load",
-        headers=headers,
-        json={"snapshot_id": "snapshots/tuned.yaml"},
-    )
+    loaded = _load(client, headers, "snapshots/tuned.yaml")
     defaulted = client.post(
         "/configuration/snapshots/default",
         headers=headers,
@@ -1157,7 +1187,7 @@ def test_configuration_snapshot_operations_use_server_adapter():
 
     assert saved.json()["ok"] is True
     assert adapter.saved[0].label == "operator_tuned"
-    assert loaded.json()["ok"] is True
+    assert loaded["ok"] is True
     assert adapter.loaded == ["snapshots/tuned.yaml"]
     assert defaulted.json()["ok"] is True
     assert adapter.defaults == ["snapshots/tuned.yaml"]
@@ -1322,15 +1352,15 @@ def test_configuration_unknown_or_stale_vehicle_state_fails_closed(
     client = _client(adapter, vehicle_provider=vehicle_provider)
     headers = _headers(client)
 
-    response = client.post(
-        "/configuration/apply",
-        headers=headers,
-        json={
+    response = _apply(
+        client,
+        headers,
+        {
             "edits": [
                 {"node_id": "controller", "name": "/control/gains/p", "value": 1.8}
             ]
         },
-    ).json()
+    )
 
     assert response["ok"] is False
     assert response["results"][0]["message"] == expected_reason
@@ -1342,10 +1372,10 @@ def test_constant_edit_is_persisted_pending_without_changing_active_value():
     client = _client(adapter)
     headers = _headers(client)
 
-    response = client.post(
-        "/configuration/apply",
-        headers=headers,
-        json={
+    response = _apply(
+        client,
+        headers,
+        {
             "edits": [
                 {
                     "node_id": "controller",
@@ -1354,7 +1384,7 @@ def test_constant_edit_is_persisted_pending_without_changing_active_value():
                 }
             ]
         },
-    ).json()
+    )
     manifest = client.get("/configuration/manifest", headers=headers).json()
     parameter = _manifest_parameters(client, headers)["/control/immutable_name"]
 

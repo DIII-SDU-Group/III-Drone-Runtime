@@ -1,8 +1,21 @@
-"""Daemon-backed runtime-control command handlers."""
+"""Daemon-backed runtime-control command handlers.
+
+The system daemon decides, for every entry point alike (``iii system``, this
+API and the GUI, the MCP), which lifecycle command is refused in flight
+(arming audit D1; docs/supervision-and-process-management.md, "Refused in
+flight"): the whole-stack stop and restart, every shutdown and stopping the
+DDS agent or the arming authority while PX4 reports the aircraft armed or in
+the air on ``real`` and ``opti_track``. Boot, start and selected-node
+commands are in-flight recovery actions and never refused. This API adds no
+gate of its own: it passes ``force`` (which overrides only a vehicle state
+PX4 has not reported) and returns the daemon's refusal with its
+``refusals`` and ``overridable``.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Callable
+import contextlib
 import inspect
 from typing import Any, Protocol
 
@@ -18,9 +31,9 @@ from iii_drone_contracts import (
 
 from ..daemon.client import DaemonCommandRefused
 
+from .arming_holds import PARAMETER_COLD_RESTART
 from .dispatch import DispatchRegistry
 from .events import RuntimeEventLog
-from .safety import RuntimeMutationGate
 
 RUNTIME_READ_ONLY_COMMANDS = {
     CommandId.RUNTIME_STATUS.value,
@@ -40,6 +53,41 @@ RUNTIME_MUTATING_COMMANDS = {
     CommandId.RUNTIME_SERVICE_STOP.value,
     CommandId.RUNTIME_SERVICE_RESTART.value,
 }
+
+
+# The parameter cold restart's hold covers the cold restart (the daemon's
+# client timeout) and the activation write after it.
+PARAMETER_COLD_RESTART_HOLD_TIMEOUT_S = 300.0
+
+
+def daemon_stop_refusal(daemon_client: Any, operation: str, *, force: bool = False) -> dict[str, Any] | None:
+    """The daemon's in-flight refusal of its own stop or restart (``lifecycle_check``), or None.
+
+    systemd, not the daemon, stops it, so the daemon is asked first. A daemon
+    that is not running has nothing to protect; one that does not answer
+    leaves the vehicle state unknown, which ``force`` overrides.
+    """
+    try:
+        running = bool(daemon_client.ping())
+    except Exception:
+        running = False
+    if not running:
+        return None
+    try:
+        daemon_client.lifecycle_check(operation, force=force)
+    except DaemonCommandRefused as exc:
+        return {"message": str(exc), **exc.details()}
+    except Exception as exc:
+        if force:
+            return None
+        return {
+            "message": (
+                f"the system daemon did not answer the in-flight check ({exc}), so the aircraft's state is "
+                "unknown; pass force when you know the aircraft is disarmed on the ground"
+            ),
+            "overridable": True,
+        }
+    return None
 
 
 # Bringing the system up against a flight controller that is configured for
@@ -107,16 +155,17 @@ class RuntimeCommandHandlers:
         *,
         daemon_client: Any,
         event_log: RuntimeEventLog,
-        mutation_gate: RuntimeMutationGate | None = None,
         configuration_controller: Any | None = None,
         px4_baseline_rejection: Callable[[], str | None] | None = None,
         lifecycle_listener: RuntimeLifecycleListener | None = None,
         status_extras: Callable[[], dict[str, Any]] | None = None,
+        arming_holds: Any | None = None,
     ):
         self.status_extras = status_extras
         self.daemon_client = daemon_client
         self.event_log = event_log
-        self.mutation_gate = mutation_gate
+        # The parameter cold restart's hold across its whole sequence.
+        self.arming_holds = arming_holds
         self.configuration_controller = configuration_controller
         self.px4_baseline_rejection = px4_baseline_rejection
         self.lifecycle_listener = lifecycle_listener
@@ -144,14 +193,9 @@ class RuntimeCommandHandlers:
             mutating=mutating,
         )
         if mutating:
-            rejection_reason = (
-                self.mutation_gate.rejection_reason(request.command_id)
-                if self.mutation_gate
-                else None
-            )
+            rejection_reason = None
             if (
-                rejection_reason is None
-                and self.px4_baseline_rejection is not None
+                self.px4_baseline_rejection is not None
                 and request.command_id in PX4_BASELINE_GATED_COMMANDS
             ):
                 rejection_reason = self.px4_baseline_rejection()
@@ -314,8 +358,10 @@ class RuntimeCommandHandlers:
                 ),
                 progress=progress,
             )
+        # Passed only when set: an older daemon client takes no ``force``.
+        forced: dict[str, Any] = {"force": True} if parameters.get("force") is True else {}
         if command_id == CommandId.RUNTIME_STOP.value:
-            stop_arguments: dict[str, Any] = {}
+            stop_arguments: dict[str, Any] = dict(forced)
             reason = parameters.get("reason")
             if isinstance(reason, str) and reason.strip():
                 # Why the system stopped: the daemon logs it.
@@ -335,6 +381,7 @@ class RuntimeCommandHandlers:
                 select_nodes=parameters.get("select_nodes", []),
                 include_dependencies=parameters.get("include_dependencies", False),
                 progress=progress,
+                **forced,
             )
         if command_id == CommandId.RUNTIME_PARAMETER_COLD_RESTART.value:
             return self._parameter_cold_restart(progress=progress)
@@ -344,6 +391,7 @@ class RuntimeCommandHandlers:
                 select_nodes=parameters.get("select_nodes", []),
                 include_dependencies=parameters.get("include_dependencies", False),
                 progress=progress,
+                **forced,
             )
         if command_id == CommandId.RUNTIME_STATUS.value:
             status = self._read_status_snapshot()
@@ -366,10 +414,16 @@ class RuntimeCommandHandlers:
         if command_id == CommandId.RUNTIME_SERVICE_START.value:
             return self._lifecycle("service_start", parameters["service_id"], progress=progress)
         if command_id == CommandId.RUNTIME_SERVICE_STOP.value:
-            return self._lifecycle("service_stop", parameters["service_id"], progress=progress)
+            return self._lifecycle("service_stop", parameters["service_id"], progress=progress, **forced)
         if command_id == CommandId.RUNTIME_SERVICE_RESTART.value:
-            return self._lifecycle("service_restart", parameters["service_id"], progress=progress)
+            return self._lifecycle("service_restart", parameters["service_id"], progress=progress, **forced)
         raise ValueError(f"unsupported runtime command: {command_id}")
+
+    def _hold(self, name: str, reason: str, *, timeout_s: float):
+        """A required operation hold (refuses when the authority is unreachable)."""
+        if self.arming_holds is None:
+            return contextlib.nullcontext()
+        return self.arming_holds.holding(name, reason, timeout_s=timeout_s, required=True)
 
     def _read_status_snapshot(self) -> dict[str, Any]:
         """Use the daemon's bounded read path without joining its mutation queue."""
@@ -548,29 +602,38 @@ class RuntimeCommandHandlers:
             except Exception:  # noqa: BLE001 - the progress never fails the command
                 pass
 
-        restarted = self._lifecycle(
-            "restart",
-            cold=True,
-            select_nodes=[],
-            include_dependencies=False,
-            progress=restart_progress,
-        )
-        if isinstance(restarted, dict) and restarted.get("success") is False:
-            raise RuntimeError(
-                str(restarted.get("error") or "the cold restart of III did not complete")
-            )
-        confirm("running", "reading the whole graph back")
-        try:
-            activated = self.configuration_controller.activate_pending_boot_parameters()
-        except Exception as exc:
-            confirm("failed", f"{exc}; stopping the stack",
-                    finish={"ok": False, "error": f"the constants could not be confirmed: {exc}"})
-            self.daemon_client.stop(
-                cleanup=True,
+        # Arming is held across the whole sequence (arming audit L8): the
+        # cold restart and the activation write after it. The authority
+        # restarts with III; the hold is sent again once it is back. Without
+        # a reachable authority nothing is changed.
+        with self._hold(
+            PARAMETER_COLD_RESTART,
+            "parameter cold restart running",
+            timeout_s=PARAMETER_COLD_RESTART_HOLD_TIMEOUT_S,
+        ):
+            restarted = self._lifecycle(
+                "restart",
+                cold=True,
                 select_nodes=[],
                 include_dependencies=False,
+                progress=restart_progress,
             )
-            raise
+            if isinstance(restarted, dict) and restarted.get("success") is False:
+                raise RuntimeError(
+                    str(restarted.get("error") or "the cold restart of III did not complete")
+                )
+            confirm("running", "reading the whole graph back")
+            try:
+                activated = self.configuration_controller.activate_pending_boot_parameters()
+            except Exception as exc:
+                confirm("failed", f"{exc}; stopping the stack",
+                        finish={"ok": False, "error": f"the constants could not be confirmed: {exc}"})
+                self.daemon_client.stop(
+                    cleanup=True,
+                    select_nodes=[],
+                    include_dependencies=False,
+                )
+                raise
         manifest = self.configuration_controller.manifest()
         if manifest.status.pending_restart:
             confirm("failed", "boot parameters remain pending after the restart",
@@ -593,20 +656,20 @@ def register_runtime_command_handlers(
     *,
     daemon_client: Any,
     event_log: RuntimeEventLog,
-    mutation_gate: RuntimeMutationGate | None = None,
     configuration_controller: Any | None = None,
     px4_baseline_rejection: Callable[[], str | None] | None = None,
     lifecycle_listener: RuntimeLifecycleListener | None = None,
     status_extras: Callable[[], dict[str, Any]] | None = None,
+    arming_holds: Any | None = None,
 ) -> RuntimeCommandHandlers:
     handlers = RuntimeCommandHandlers(
         daemon_client=daemon_client,
         event_log=event_log,
-        mutation_gate=mutation_gate,
         configuration_controller=configuration_controller,
         px4_baseline_rejection=px4_baseline_rejection,
         lifecycle_listener=lifecycle_listener,
         status_extras=status_extras,
+        arming_holds=arming_holds,
     )
     handlers.register(registry)
     return handlers

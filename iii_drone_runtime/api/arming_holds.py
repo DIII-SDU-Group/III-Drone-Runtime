@@ -9,26 +9,38 @@ keep it by holding again before its ttl ends; ``/arming_authority/status``
 (reliable, transient local, about once a second) lists the active holds and
 the PX4 registration.
 
-The Runtime's holds (owner ``runtime_api/<name>``):
+The Runtime's holds:
 
-- the pre-arm gates (``FlightCommandGate.arming_hold_reasons``): the onboard
-  clock not settled, Custom Operation still selected from the last flight.
-  ``set_gate_holds`` makes the wanted gate holds exactly the given ones,
-  once a second; the Runtime keeps refusing its own (GUI, ``iii``) arming
-  with the same text;
-- ``holding(name, reason)`` around a PX4 parameter baseline write and a
-  configuration write.
+- the pre-arm gates (``FlightCommandGate.arming_hold_reasons``; condition
+  holds, owner ``runtime_api/<name>``): the onboard clock not settled,
+  Custom Operation still selected from the last flight. ``set_gate_holds``
+  makes the wanted gate holds exactly the given ones, once a second; the
+  Runtime keeps refusing its own (GUI, ``iii``) arming with the same text;
+- operation holds (``acquire``/``release_owner``, or ``holding(...)``), each
+  with its own owner ``runtime_api/<name>/<n>`` so overlapping operations
+  never release each other's hold, ending at the operation's timeout (it is
+  released and logged then, arming audit D7): the PX4 parameter baseline
+  write, the parameter cold restart, the OptiTrack calibration and the CLI's
+  lease holds (``POST /cli/arming/hold``: deploy, provision, ``iii config
+  sync``'s file write).
 
 Requests never wait: they are sent on the Runtime's ROS executor and refreshed
 every ``REFRESH_S`` (ttl ``DEFAULT_TTL_S``, so a dead Runtime API blocks
-arming for at most that long). ``other_holds()`` lists the holds of the other
-owners (the system daemon's PX4 log download, ...) for the arming
-permission's reasons.
+arming for at most that long). ``other_holds()`` lists the active holds other
+than the gate holds (the daemon's, the configuration server's, the Runtime's
+own operations) for the arming permission's reasons.
+
+An unreachable authority (no fresh status, or its hold service not ready) is
+never silent: ``unreachable()`` says why, ``state()`` carries it, a WARN is
+logged while wanted holds cannot be sent (and once when they can again), and
+``holding(..., required=True)`` refuses to start the operation
+(``ArmingHoldUnavailable``) instead of running it unheld.
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
+import itertools
 import logging
 import threading
 import time
@@ -48,7 +60,14 @@ CUSTOM_OPERATION_SELECTED = "custom_operation_selected"
 CLOCK_NOT_SETTLED = "clock_not_settled"
 GATE_HOLDS = (CUSTOM_OPERATION_SELECTED, CLOCK_NOT_SETTLED)
 PX4_PARAMETER_BASELINE = "px4_parameter_baseline"
-CONFIGURATION_WRITE = "configuration_write"
+PARAMETER_COLD_RESTART = "parameter_cold_restart"
+OPTI_TRACK_CALIBRATION = "opti_track_calibration"
+# The CLI's lease holds (POST /cli/arming/hold): runtime_api/cli/<name>/<n>.
+CLI_HOLD_PREFIX = "cli"
+
+
+class ArmingHoldUnavailable(RuntimeError):
+    """An operation that must hold arming could not: the authority is unreachable."""
 
 LOGGER = logging.getLogger("iii_drone_runtime.arming_holds")
 
@@ -74,12 +93,16 @@ class RuntimeArmingHolds:
         self._client_node: Any = None
         self._request_type: Any = None
         self._lock = threading.Lock()
-        # owner -> [reason, sent_at | None]
+        # owner -> [reason, sent_at | None, deadline | None]
         self._wanted: dict[str, list[Any]] = {}
         self._releases: list[str] = []
         self._status: dict | None = None
         self._status_at: float | None = None
         self._last_refusal: str | None = None
+        self._sequence = itertools.count(1)
+        # Since when wanted holds could not be sent (None: they could), for the WARN.
+        self._unsent_since: float | None = None
+        self._unsent_detail: str | None = None
 
     @staticmethod
     def owner(name: str) -> str:
@@ -135,16 +158,38 @@ class RuntimeArmingHolds:
         return {**status, "status_age_s": round(age, 1)}
 
     def other_holds(self) -> list[str]:
-        """The other owners' active holds: 'arming held by <owner>: <reason>'."""
+        """The active holds other than the gate holds: 'arming held by <owner>: <reason>'.
+
+        The gate holds carry the flight gate's own text already; every other
+        hold, the Runtime's own operation holds included, is listed.
+        """
         authority = self.authority()
         if authority is None:
             return []
-        prefix = f"{OWNER_PREFIX}/"
+        gates = {self.owner(name) for name in GATE_HOLDS}
         return [
             f"arming held by {hold['owner']}: {hold['reason']}"
             for hold in authority["holds"]
-            if not hold["owner"].startswith(prefix)
+            if hold["owner"] not in gates
         ]
+
+    def unreachable(self) -> str | None:
+        """None while holds reach the authority, else why not."""
+        if self._node_provider() is None:
+            return "the Runtime API's ROS node is not running"
+        with self._lock:
+            status_at = self._status_at
+        if status_at is None:
+            return "III's arming authority has not reported (it runs while III is booted)"
+        age = self._clock() - status_at
+        if age > STATUS_STALE_S:
+            return f"III's arming authority has not reported for {age:.0f} s"
+        client = self._ensure_client()
+        if client is None:
+            return "the arming hold client is unavailable"
+        if not client.service_is_ready():
+            return "III's arming authority's hold service is not available"
+        return None
 
     # -- the wanted holds --------------------------------------------------------------
 
@@ -153,7 +198,7 @@ class RuntimeArmingHolds:
         with self._lock:
             wanted = self._wanted.get(owner)
             if wanted is None or wanted[0] != reason:
-                self._wanted[owner] = [reason, None]
+                self._wanted[owner] = [reason, None, None]
             if owner in self._releases:
                 self._releases.remove(owner)
         self.send_due()
@@ -167,6 +212,36 @@ class RuntimeArmingHolds:
                 self._releases.append(owner)
         self.send_due()
 
+    def acquire(self, name: str, reason: str, timeout_s: float) -> str:
+        """An operation hold with its own owner, ending at ``timeout_s``; returns the owner."""
+        with self._lock:
+            owner = f"{self.owner(name)}/{next(self._sequence)}"
+            self._wanted[owner] = [reason, None, self._clock() + max(0.0, float(timeout_s))]
+        self.send_due()
+        return owner
+
+    def renew(self, owner: str, reason: str, timeout_s: float) -> bool:
+        """Extend an operation hold to ``timeout_s`` from now (False: no such hold)."""
+        with self._lock:
+            wanted = self._wanted.get(owner)
+            if wanted is None or wanted[2] is None:
+                return False
+            if wanted[0] != reason:
+                wanted[0], wanted[1] = reason, None
+            wanted[2] = self._clock() + max(0.0, float(timeout_s))
+        self.send_due()
+        return True
+
+    def release_owner(self, owner: str) -> bool:
+        """End an operation hold (its owner from ``acquire``)."""
+        with self._lock:
+            if self._wanted.pop(owner, None) is None:
+                return False
+            if owner not in self._releases:
+                self._releases.append(owner)
+        self.send_due()
+        return True
+
     def set_gate_holds(self, reasons: dict[str, str]) -> None:
         """The pre-arm gates' holds are exactly ``reasons`` (name -> reason)."""
         for name in GATE_HOLDS:
@@ -176,19 +251,29 @@ class RuntimeArmingHolds:
                 self.release(name)
 
     @contextmanager
-    def holding(self, name: str, reason: str) -> Iterator[None]:
-        """Hold arming while the block runs (never waits for the authority)."""
+    def holding(self, name: str, reason: str, *, timeout_s: float, required: bool = False) -> Iterator[str]:
+        """Hold arming while the block runs (an operation hold; never waits for the authority).
+
+        ``required``: refuse (``ArmingHoldUnavailable``) before the block runs
+        when the authority is unreachable, instead of running it unheld.
+        Otherwise an unreachable authority is logged (WARN) and the block runs.
+        """
+        unreachable = self.unreachable()
+        if unreachable is not None:
+            if required:
+                raise ArmingHoldUnavailable(
+                    f"arming cannot be held for {reason}: {unreachable}; nothing was changed "
+                    "(boot III, 'iii system boot', and try again)"
+                )
+            LOGGER.warning("%s runs without an arming hold: %s", reason, unreachable)
+        owner = self.acquire(name, reason, timeout_s)
         try:
-            self.hold(name, reason)
-        except Exception as exc:  # a hold never stops the operation
-            LOGGER.warning("holding arming for %s failed: %s", name, exc)
-        try:
-            yield
+            yield owner
         finally:
             try:
-                self.release(name)
+                self.release_owner(owner)
             except Exception as exc:
-                LOGGER.warning("releasing the arming hold %s failed: %s", name, exc)
+                LOGGER.warning("releasing the arming hold %s failed: %s", owner, exc)
 
     def wanted(self) -> dict[str, str]:
         with self._lock:
@@ -229,11 +314,52 @@ class RuntimeArmingHolds:
         request.ttl_s = float(self._ttl) if op == OP_HOLD else 0.0
         return request
 
+    def _expire(self, now: float) -> None:
+        """Operation holds past their timeout end (D7): released and logged."""
+        expired = []
+        with self._lock:
+            for owner, wanted in list(self._wanted.items()):
+                if wanted[2] is not None and now >= wanted[2]:
+                    del self._wanted[owner]
+                    expired.append((owner, wanted[0]))
+                    if owner not in self._releases:
+                        self._releases.append(owner)
+        for owner, reason in expired:
+            LOGGER.warning(
+                "the arming hold %s (%s) ended at its operation's timeout while the operation still ran; "
+                "arming is no longer held for it", owner, reason,
+            )
+
+    def _note_unsent(self, detail: str | None) -> None:
+        """WARN once when wanted holds cannot be sent, and once when they can again."""
+        now = self._clock()
+        if detail is not None:
+            with self._lock:
+                wanted = sorted(self._wanted)
+            if wanted and self._unsent_since is None:
+                self._unsent_since, self._unsent_detail = now, detail
+                LOGGER.warning(
+                    "III's arming authority is unreachable (%s): arming is NOT held for %s; sent once it is back",
+                    detail, ", ".join(wanted),
+                )
+            return
+        if self._unsent_since is not None:
+            LOGGER.warning(
+                "III's arming authority is reachable again after %.0f s: holds sent", now - self._unsent_since
+            )
+            self._unsent_since = self._unsent_detail = None
+
     def send_due(self) -> None:
         """Send what is due now: releases, new holds and refreshes. Never waits."""
+        self._expire(self._clock())
         client = self._ensure_client()
         if client is None or not client.service_is_ready():
+            self._note_unsent(
+                "the arming hold client is unavailable" if client is None
+                else "its hold service is not available"
+            )
             return
+        self._note_unsent(None)
         now = self._clock()
         with self._lock:
             releases, self._releases = self._releases, []
@@ -264,8 +390,15 @@ class RuntimeArmingHolds:
             future.add_done_callback(done)
 
     def state(self) -> dict:
+        unreachable = self.unreachable()
         return {
             "wanted": self.wanted(),
             "authority": self.authority(),
             "last_refusal": self._last_refusal,
+            "reachable": unreachable is None,
+            "unreachable": unreachable,
+            # Wanted holds that could not be sent, and since when (monotonic age).
+            "unsent_for_s": (
+                None if self._unsent_since is None else round(self._clock() - self._unsent_since, 1)
+            ),
         }

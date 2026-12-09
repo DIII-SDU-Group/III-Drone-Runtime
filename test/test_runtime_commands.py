@@ -21,6 +21,7 @@ from iii_drone_runtime.api.runtime_commands import (
 from iii_drone_runtime.api.safety import RuntimeMutationGate, VehicleSafetyState
 from iii_drone_runtime.api.system_adapter import RuntimeSystemAdapter
 
+from arming_fakes import arming_holds as fake_arming_holds
 from flight_data_fakes import blocking_px4_log, daemon_flight_data
 
 
@@ -89,6 +90,10 @@ class _FakeDaemonClient:
         self.calls.append(("service_restart", service_id))
         return {"success": True, "service_id": service_id}
 
+    def lifecycle_check(self, operation, force=False, **fields):
+        self.calls.append(("lifecycle_check", operation, force))
+        return {"allowed": True, "refusals": [], "forced": []}
+
 
 class _FakeSystemd:
     def is_active(self, service):
@@ -103,7 +108,7 @@ class _FakeSystemd:
 
 
 def _client(
-    daemon: _FakeDaemonClient, mutation_gate=None, configuration_adapter=None
+    daemon: _FakeDaemonClient, mutation_gate=None, configuration_adapter=None, arming_holds=None
 ) -> TestClient:
     adapter = RuntimeSystemAdapter(daemon_client=daemon, systemd=_FakeSystemd())
     vehicle = VehicleDomainState(
@@ -125,6 +130,7 @@ def _client(
                 state=lambda: vehicle,
                 dangerous_command_rejection_reason=lambda: None,
             ),
+            arming_holds=arming_holds if arming_holds is not None else fake_arming_holds(),
             mutation_gate=(
                 mutation_gate
                 if mutation_gate is not None
@@ -517,6 +523,102 @@ def test_parameter_cold_restart_reports_a_failed_restart():
 
     assert response["accepted"] is False
     assert "System boot failed" in response["message"]
+
+
+def test_parameter_cold_restart_holds_arming_across_the_restart_and_the_activation():
+    """L8: one operation hold from before the cold restart until the activation is written."""
+    holds = fake_arming_holds()
+    seen = {}
+
+    class _Daemon(_FakeDaemonClient):
+        def restart(self, **kwargs):
+            seen["restart"] = dict(holds.wanted())
+            return super().restart(**kwargs)
+
+    class _Adapter(_PendingConfigurationAdapter):
+        def activate_pending_boot_parameters(self):
+            seen["activation"] = dict(holds.wanted())
+            return super().activate_pending_boot_parameters()
+
+    daemon = _Daemon()
+    client = _client(daemon, configuration_adapter=_Adapter(daemon), arming_holds=holds)
+
+    response = _parameter_cold_restart(client)
+
+    assert response["accepted"] is True, response
+    assert seen["restart"]["runtime_api/parameter_cold_restart/1"] == "parameter cold restart running"
+    assert seen["activation"]["runtime_api/parameter_cold_restart/1"] == "parameter cold restart running"
+    assert "runtime_api/parameter_cold_restart/1" not in holds.wanted()
+    sent = [request[:2] for request in holds.fake_client.requests if "parameter_cold_restart" in request[1]]
+    assert sent == [(0, "runtime_api/parameter_cold_restart/1"), (1, "runtime_api/parameter_cold_restart/1")]
+
+
+def test_parameter_cold_restart_changes_nothing_without_a_reachable_authority():
+    daemon = _FakeDaemonClient()
+    client = _client(
+        daemon,
+        configuration_adapter=_PendingConfigurationAdapter(daemon),
+        arming_holds=fake_arming_holds(reachable=False),
+    )
+
+    response = _parameter_cold_restart(client)
+
+    assert response["accepted"] is False
+    assert response["message"].startswith("arming cannot be held for parameter cold restart running")
+    assert not any(call[0] == "restart" for call in daemon.calls)
+
+
+# -- D1: the daemon decides the in-flight refusal; this API passes force ----------
+
+
+@pytest.mark.parametrize(
+    ("command_id", "parameters", "call"),
+    [
+        ("runtime.stop", {"cleanup": True}, "stop"),
+        ("runtime.restart", {"cold": True}, "restart"),
+        ("runtime.shutdown", {}, "shutdown"),
+    ],
+)
+def test_force_is_passed_to_the_daemon_only_when_set(command_id, parameters, call):
+    daemon = _FakeDaemonClient()
+    client = _client(daemon)
+    headers = _headers(client)
+    for request_id, extra in (("plain", {}), ("forced", {"force": True})):
+        response = client.post(
+            "/commands/actions/start",
+            headers=headers,
+            json={"request_id": f"{call}-{request_id}", "command_id": command_id,
+                  "parameters": {**parameters, **extra}},
+        ).json()
+        assert response["accepted"] is True, response
+    calls = [entry[1] for entry in daemon.calls if entry[0] == call]
+    assert "force" not in calls[0]
+    assert calls[1]["force"] is True
+
+
+def test_force_reaches_a_service_stop_and_restart():
+    class _Daemon(_FakeDaemonClient):
+        def service_stop(self, service_id, force=False):
+            self.calls.append(("service_stop", service_id, force))
+            return {"success": True}
+
+        def service_restart(self, service_id, force=False):
+            self.calls.append(("service_restart", service_id, force))
+            return {"success": True}
+
+    daemon = _Daemon()
+    client = _client(daemon)
+    headers = _headers(client)
+    for command_id in ("runtime.service.stop", "runtime.service.restart"):
+        response = client.post(
+            "/commands/actions/start",
+            headers=headers,
+            json={"request_id": command_id, "command_id": command_id,
+                  "parameters": {"service_id": "micro_ros_agent", "force": True}},
+        ).json()
+        assert response["accepted"] is True
+    assert ("service_stop", "micro_ros_agent", True) in daemon.calls
+    assert ("service_restart", "micro_ros_agent", True) in daemon.calls
 
 
 # -- stop reasons, lifecycle notes and the daemon's PX4 log refusal ----------------

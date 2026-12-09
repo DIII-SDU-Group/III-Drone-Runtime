@@ -118,10 +118,15 @@ ready to arm" (disarmed, landed, PX4 arming checks passed) instead of "Aircraft
 armed and airborne". Other modes, and every mode of the other profiles, start
 airborne as before.
 
-On aircraft profiles (`real`, `opti_track`) runtime lifecycle mutations
-(boot, start, stop, restart, shutdown, service control) require live fused PX4
-state showing the aircraft disarmed and landed; unknown, stale or disputed
-state refuses. `GET /clock/status` reports the onboard chrony settledness that
+Runtime lifecycle commands are refused in flight by the system daemon, for
+every entry point alike (docs/supervision-and-process-management.md 7.1): on
+`real` and `opti_track` the whole-stack stop and restart, every shutdown and
+stopping the DDS agent or the arming authority while PX4 reports the aircraft
+armed or in the air, a state PX4 has not reported unless `force`. Boot, start
+and selected-node commands are never refused (in-flight recovery). This API
+adds no gate of its own and passes the daemon's refusal (`refusals`,
+`overridable`) through. Its arming holds (`api/arming_holds.py`, the CLI's
+lease `POST /cli/arming/hold`) are listed in docs/runtime-launch-and-node-graph.md 7. `GET /clock/status` reports the onboard chrony settledness that
 gates arming and mission activation.
 
 ## Gripper

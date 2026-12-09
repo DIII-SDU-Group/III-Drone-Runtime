@@ -24,10 +24,21 @@ class DaemonCommandRefused(RuntimeError):
         value = self.response.get("px4_log")
         return value if isinstance(value, dict) else None
 
+    @property
+    def overridable(self) -> bool | None:
+        """For an in-flight refusal: whether ``force`` would override it (a state PX4 has not reported)."""
+        value = self.response.get("overridable")
+        return value if isinstance(value, bool) else None
+
     def details(self) -> dict:
         details = {"daemon_code": self.code}
         if self.px4_log is not None:
             details["px4_log"] = self.px4_log
+        refusals = self.response.get("refusals")
+        if isinstance(refusals, list):
+            details["refusals"] = refusals
+        if self.overridable is not None:
+            details["overridable"] = self.overridable
         return details
 
 
@@ -181,6 +192,12 @@ class DaemonClient:
             }
         )
 
+    # ``force`` (stop, restart, shutdown, service stop and restart): the
+    # daemon refuses these in flight on real and opti_track; force overrides
+    # only a vehicle state PX4 has not reported, never an armed or flying
+    # aircraft (docs/supervision-and-process-management.md, "Refused in
+    # flight"). An older daemon ignores the key.
+
     def stop(
         self,
         *,
@@ -188,6 +205,7 @@ class DaemonClient:
         select_nodes: list[str],
         include_dependencies: bool,
         reason: str | None = None,
+        force: bool = False,
         **progress,
     ) -> dict:
         request = {
@@ -201,28 +219,49 @@ class DaemonClient:
         # ignores the key.
         if reason:
             request["reason"] = reason
+        if force:
+            request["force"] = True
         return self._request(request)
 
-    def restart(self, *, cold: bool, select_nodes: list[str], include_dependencies: bool, **progress) -> dict:
-        return self._request(
-            {
-                "command": "restart",
-                "cold": cold,
-                "select_nodes": select_nodes,
-                "include_dependencies": include_dependencies,
-                **_progress_fields(progress),
-            }
-        )
+    def restart(
+        self, *, cold: bool, select_nodes: list[str], include_dependencies: bool, force: bool = False, **progress
+    ) -> dict:
+        request = {
+            "command": "restart",
+            "cold": cold,
+            "select_nodes": select_nodes,
+            "include_dependencies": include_dependencies,
+            **_progress_fields(progress),
+        }
+        if force:
+            request["force"] = True
+        return self._request(request)
 
-    def shutdown(self, *, select_nodes: list[str], include_dependencies: bool, **progress) -> dict:
-        return self._request(
-            {
-                "command": "shutdown",
-                "select_nodes": select_nodes,
-                "include_dependencies": include_dependencies,
-                **_progress_fields(progress),
-            }
-        )
+    def shutdown(
+        self, *, select_nodes: list[str], include_dependencies: bool, force: bool = False, **progress
+    ) -> dict:
+        request = {
+            "command": "shutdown",
+            "select_nodes": select_nodes,
+            "include_dependencies": include_dependencies,
+            **_progress_fields(progress),
+        }
+        if force:
+            request["force"] = True
+        return self._request(request)
+
+    def lifecycle_check(self, operation: str, *, force: bool = False, **fields) -> dict:
+        """Whether the daemon would refuse ``operation`` now (in flight), without running it.
+
+        ``operation`` is a lifecycle command or ``daemon_stop`` /
+        ``daemon_restart`` (run by systemd, so the CLI and the Runtime API ask
+        first). Answered at once: ``{"allowed": true, "refusals", "forced"}``;
+        a refusal raises ``DaemonCommandRefused`` with the daemon's reply.
+        """
+        request = {"command": "lifecycle_check", "operation": operation, **fields}
+        if force:
+            request["force"] = True
+        return self._request(request, timeout_sec=5.0)
 
     def lifecycle_progress(self, operation_id: str | None = None, *, since: int = 0, wait_sec: float = 0.0) -> dict:
         """``{"operation", "events", "seq"}``: a lifecycle operation's steps (a bounded long poll).
@@ -313,11 +352,17 @@ class DaemonClient:
     def service_start(self, service_id: str, **progress) -> dict:
         return self._request({"command": "service_start", "service_id": service_id, **_progress_fields(progress)})
 
-    def service_stop(self, service_id: str, **progress) -> dict:
-        return self._request({"command": "service_stop", "service_id": service_id, **_progress_fields(progress)})
+    def service_stop(self, service_id: str, *, force: bool = False, **progress) -> dict:
+        request = {"command": "service_stop", "service_id": service_id, **_progress_fields(progress)}
+        if force:
+            request["force"] = True
+        return self._request(request)
 
-    def service_restart(self, service_id: str, **progress) -> dict:
-        return self._request({"command": "service_restart", "service_id": service_id, **_progress_fields(progress)})
+    def service_restart(self, service_id: str, *, force: bool = False, **progress) -> dict:
+        request = {"command": "service_restart", "service_id": service_id, **_progress_fields(progress)}
+        if force:
+            request["force"] = True
+        return self._request(request)
 
     def log_dir(self, entity_id: str) -> str:
         return self._request({"command": "log_dir", "entity_id": entity_id})["log_dir"]

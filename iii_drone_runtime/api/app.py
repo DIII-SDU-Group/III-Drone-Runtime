@@ -15,6 +15,8 @@ import uuid
 
 
 AIRCRAFT_PROFILES = {"real", "opti_track", "hil"}
+# The PX4 parameter baseline's arming hold: the write, the reboot and PX4's return.
+PX4_PARAMETER_BASELINE_HOLD_TIMEOUT_S = 300.0
 LIFECYCLE_LOGGER = logging.getLogger("iii_drone_runtime.lifecycle")
 LIVE_STATE_LOGGER = logging.getLogger("iii_drone_runtime.live_state")
 # The configuration domain is published when it changes, checked this often.
@@ -188,13 +190,18 @@ from .px4_state import (
     HilSimBatteryChargeRelay,
     RosPx4StateCache,
 )
-from .runtime_commands import RuntimeCommandHandlers
+from .runtime_commands import RuntimeCommandHandlers, daemon_stop_refusal
 from .px4_parameters import Px4ParameterBaseline
 from .px4_reboot import COMMAND_ID as PX4_REBOOT_COMMAND_ID, Px4Reboot
 from .safety import RuntimeMutationGate, vehicle_safety_state
 from .session import SessionMetadata
 from .session_logs import RuntimeSessionLogs
-from .arming_holds import CONFIGURATION_WRITE, PX4_PARAMETER_BASELINE, RuntimeArmingHolds
+from .arming_holds import (
+    PX4_PARAMETER_BASELINE,
+    ArmingHoldUnavailable,
+    RuntimeArmingHolds,
+)
+from .arming_lease import register_arming_hold_route
 from .simulation import SimulationRuntimeController
 from .state_bus import RuntimeStateBus
 from .supervision_health import SupervisionHealthCache
@@ -594,10 +601,11 @@ def create_app(
         mode_label_provider=px4_registered_mode_label,
         external_vision=runtime_external_vision,
     )
-    # The research platform is intentionally open to the attending developer,
-    # but an aircraft must not lose its runtime in flight: runtime lifecycle
-    # mutations follow the live fused PX4 state (the gate itself lets the
-    # virtual HIL/SIM profiles through).
+    # Ground-only mutations this API runs itself (the OptiTrack calibration
+    # start) need live disarmed-and-landed evidence (the gate itself lets the
+    # virtual HIL/SIM profiles through). Runtime lifecycle commands are not
+    # gated here: the system daemon refuses the in-flight ones for every entry
+    # point alike (arming audit D1).
     runtime_mutation_gate = mutation_gate
     if runtime_mutation_gate is None and runtime_settings.profile in AIRCRAFT_PROFILES:
         runtime_mutation_gate = RuntimeMutationGate(
@@ -1487,16 +1495,24 @@ def create_app(
         flight_data = runtime_flight_data.raw()
         if flight_data is not None:
             extras["flight_data"] = flight_data
+        try:
+            # The Runtime's holds and whether they reach the authority.
+            extras["runtime_arming_holds"] = runtime_arming_holds.state()
+        except Exception as exc:  # never fail the status
+            extras["runtime_arming_holds"] = {"reachable": False, "unreachable": str(exc)}
         return extras
 
+    # Runtime lifecycle commands: the system daemon refuses the in-flight
+    # ones for every entry point alike (arming audit D1); this API adds no
+    # vehicle gate of its own.
     runtime_command_handlers = RuntimeCommandHandlers(
         daemon_client=runtime_system.daemon_client,
         event_log=event_log,
-        mutation_gate=runtime_mutation_gate,
         configuration_controller=runtime_configuration,
         px4_baseline_rejection=runtime_px4_baseline.rejection_reason,
         lifecycle_listener=RuntimeLifecycleCommands(),
         status_extras=runtime_status_extras,
+        arming_holds=runtime_arming_holds,
     )
 
     published_system: dict[str, object] = {"key": None}
@@ -1640,6 +1656,7 @@ def create_app(
             event_log=event_log,
             profile=runtime_settings.profile,
             mutation_gate=runtime_mutation_gate,
+            arming_holds=runtime_arming_holds,
         )
         register_payload_command_handlers(
             dispatcher,
@@ -2285,16 +2302,10 @@ def create_app(
         runtime_state_bus.snapshot.configuration = state
         return state
 
-    @app.post("/configuration/apply")
-    def configuration_apply(
-        request: ConfigurationApplyRequest,
-        session_metadata: SessionMetadata = Depends(require_browser_session),
-    ):
-        del session_metadata
-        with runtime_arming_holds.holding(CONFIGURATION_WRITE, "configuration write running"):
-            response = runtime_configuration.apply(request)
-        runtime_state_bus.snapshot.configuration = runtime_configuration.state()
-        return response
+    # Configuration writes go through the command dispatcher
+    # (configuration.apply, configuration.snapshot.load: the GUI and
+    # /cli/commands). The configuration server holds arming around every
+    # write itself (arming audit D2), whoever calls it.
 
     @app.get("/configuration/snapshots")
     def configuration_snapshots(
@@ -2315,17 +2326,6 @@ def create_app(
     ):
         del session_metadata
         response = runtime_configuration.save_snapshot(request)
-        runtime_state_bus.snapshot.configuration = runtime_configuration.state()
-        return response
-
-    @app.post("/configuration/snapshots/load")
-    def configuration_snapshot_load(
-        request: SnapshotLoadRequest,
-        session_metadata: SessionMetadata = Depends(require_browser_session),
-    ):
-        del session_metadata
-        with runtime_arming_holds.holding(CONFIGURATION_WRITE, "configuration snapshot load running"):
-            response = runtime_configuration.load_snapshot(request)
         runtime_state_bus.snapshot.configuration = runtime_configuration.state()
         return response
 
@@ -2447,6 +2447,10 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
         return living.model_dump(mode="json")
 
+    # The CLI's lease holds: deploy, provision, the config sync file write
+    # (arming audit D4).
+    register_arming_hold_route(app, arming_holds=runtime_arming_holds, event_log=event_log)
+
     # iii config sync --mode defaults through the configuration server.
     register_configuration_sync_route(
         app,
@@ -2454,7 +2458,6 @@ def create_app(
         profile=runtime_settings.profile,
         vehicle_state=lambda: vehicle_safety_state(runtime_px4_state.state()),
         event_log=event_log,
-        arming_holds=runtime_arming_holds,
     )
 
     @app.post("/cli/configuration/mirror/ack")
@@ -2744,10 +2747,17 @@ def create_app(
         result: dict = {}
         if reason is None:
             try:
+                # Required: PX4 parameters are never written unheld; the hold
+                # ends at the apply's own bound (write, reboot, return).
                 with runtime_arming_holds.holding(
-                    PX4_PARAMETER_BASELINE, "PX4 parameter baseline being written"
+                    PX4_PARAMETER_BASELINE,
+                    "PX4 parameter baseline being written",
+                    timeout_s=PX4_PARAMETER_BASELINE_HOLD_TIMEOUT_S,
+                    required=True,
                 ):
                     result = runtime_px4_baseline.apply()
+            except ArmingHoldUnavailable as exc:
+                reason = str(exc)
             except Exception as exc:
                 reason = str(exc)
         event_log.record_command_decision(
@@ -2887,9 +2897,19 @@ def create_app(
 
     @app.post("/runtime/daemon/restart")
     def runtime_daemon_restart(
+        force: bool = False,
         session_metadata: SessionMetadata = Depends(require_browser_session),
     ) -> dict:
+        """Restart the system daemon (III goes down with it, then auto-boots).
+
+        Refused in flight like ``iii system daemon restart`` (arming audit
+        D1): the daemon's ``lifecycle_check`` decides; ``force`` overrides
+        only a vehicle state PX4 has not reported (409 with the refusal).
+        """
         del session_metadata
+        refusal = daemon_stop_refusal(runtime_system.daemon_client, "daemon_restart", force=force)
+        if refusal is not None:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=refusal)
         return runtime_system.restart_daemon().as_dict()
 
     @app.get("/runtime/daemon/nodes")

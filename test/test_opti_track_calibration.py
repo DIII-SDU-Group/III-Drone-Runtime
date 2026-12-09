@@ -8,11 +8,15 @@ from iii_drone_runtime.api.app import RuntimeApiSettings, create_app
 from iii_drone_runtime.api.external_vision import ExternalVisionMonitor
 from iii_drone_runtime.api.opti_track_calibration import (
     CALIBRATION_CANCEL_SERVICE,
+    CALIBRATION_HOLD_REASON,
+    CALIBRATION_HOLD_TIMEOUT_S,
     CALIBRATION_START_SERVICE,
     ConfigurationAlignmentPersister,
     OptiTrackCalibrationMonitor,
 )
 from iii_drone_runtime.api.safety import RuntimeMutationGate, VehicleSafetyState
+
+from arming_fakes import arming_holds as fake_arming_holds
 
 
 def _status(state, session_id="calibration-1-100", **values):
@@ -201,15 +205,17 @@ class _Relay:
         return self.responses.get(service, (True, "calibration-1-100"))
 
 
-def _client(profile, relay, *, armed=False):
+def _client(profile, relay, *, armed=False, holds=None):
     gate = RuntimeMutationGate(
         VehicleSafetyState(known=True, fresh=True, armed=armed, in_air=False), profile=profile
     )
-    return TestClient(create_app(
+    client = TestClient(create_app(
         settings=RuntimeApiSettings(runtime_id="iii-runtime", runtime_name="III Runtime", profile=profile),
         opti_track_calibration_service=relay,
         mutation_gate=gate,
+        arming_holds=holds if holds is not None else fake_arming_holds(),
     ))
+    return client
 
 
 def _start(client, command_id, path="/commands/actions/start"):
@@ -265,3 +271,61 @@ def test_a_relay_refusal_is_a_rejection_with_its_reason():
     assert response["accepted"] is False
     assert response["rejection"]["code"] == "conflict"
     assert "no OptiTrack pose" in response["message"]
+
+
+# -- the arming hold (arming audit C5) ----------------------------------------------------
+
+HOLD = "runtime_api/opti_track_calibration/1"
+
+
+def test_arming_is_held_from_the_start_until_the_session_is_cancelled():
+    relay = _Relay()
+    holds = fake_arming_holds()
+    client = _client("opti_track", relay, holds=holds)
+    assert _start(client, CommandId.OPTI_TRACK_CALIBRATION_START.value)["accepted"] is True
+    assert holds.wanted()[HOLD] == CALIBRATION_HOLD_REASON
+    assert _start(client, CommandId.OPTI_TRACK_CALIBRATION_CANCEL.value)["accepted"] is True
+    assert HOLD not in holds.wanted()
+
+
+def test_the_hold_ends_when_the_result_is_persisted_or_the_session_fails():
+    holds = fake_arming_holds()
+    persisted = []
+
+    class Persister:
+        def persist(self, roll, pitch, yaw):
+            # Still held while the result is written.
+            persisted.append(dict(holds.wanted()))
+            return True, "saved"
+
+    monitor = OptiTrackCalibrationMonitor(enabled=True, persister=Persister(), run_in_background=lambda work: work())
+    owner = holds.acquire("opti_track_calibration", CALIBRATION_HOLD_REASON, 300.0)
+    monitor.hold_until_done(owner, holds.release_owner)
+    monitor.handle_status_message(_status("collecting", "s-1"))
+    assert owner in holds.wanted()
+    monitor.handle_status_message(_status("succeeded", "s-1"))
+    assert persisted and owner in persisted[0]
+    assert owner not in holds.wanted()
+
+    failed = holds.acquire("opti_track_calibration", CALIBRATION_HOLD_REASON, 300.0)
+    monitor.hold_until_done(failed, holds.release_owner)
+    monitor.handle_status_message(_status("failed", "s-2"))
+    assert failed not in holds.wanted()
+
+
+def test_a_start_is_refused_before_the_relay_without_a_reachable_authority():
+    relay = _Relay()
+    holds = fake_arming_holds(reachable=False)
+    response = _start(_client("opti_track", relay, holds=holds), CommandId.OPTI_TRACK_CALIBRATION_START.value)
+    assert response["accepted"] is False
+    assert response["message"].startswith("arming cannot be held during the calibration")
+    assert relay.calls == [] and holds.wanted() == {}
+
+
+def test_a_hung_calibration_hold_ends_at_its_timeout():
+    holds = fake_arming_holds()
+    client = _client("opti_track", _Relay(), holds=holds)
+    _start(client, CommandId.OPTI_TRACK_CALIBRATION_START.value)
+    holds.fake_clock.now += CALIBRATION_HOLD_TIMEOUT_S
+    holds.send_due()
+    assert HOLD not in holds.wanted()

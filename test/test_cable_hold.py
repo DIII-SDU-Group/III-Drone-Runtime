@@ -27,6 +27,8 @@ from iii_drone_runtime.api.payload import PayloadStatusCache
 from iii_drone_runtime.api.px4_reboot import Px4Reboot
 from iii_drone_runtime.api.runtime_commands import RUNTIME_MUTATING_COMMANDS
 from iii_drone_runtime.api.safety import RuntimeMutationGate, VehicleSafetyState
+
+from arming_fakes import arming_holds as fake_arming_holds
 from iii_drone_runtime.api.system_adapter import RuntimeSystemAdapter
 
 from test_flight_data_monitor import _vehicle
@@ -211,6 +213,7 @@ def _app(profile="sim", *, gripper_status=None, on_cable=None, mode=None, vehicl
         mission_status=mission,
         px4_parameter_baseline=baseline,
         px4_state_provider=SimpleNamespace(state=lambda: vehicle, dangerous_command_rejection_reason=lambda: None),
+        arming_holds=fake_arming_holds(),
     ))
     client.daemon, client.systemd, client.payload = daemon, systemd, payload
     return client
@@ -262,12 +265,14 @@ def test_every_runtime_lifecycle_command_runs_while_perched_on_the_cable(profile
 
 
 @pytest.mark.parametrize("profile", ["real", "opti_track"])
-def test_the_vehicle_gate_from_before_the_cable_hold_still_decides(profile):
-    # Only an armed, flying or unknown aircraft refuses a runtime restart, as before.
+def test_the_gripper_node_restarts_on_the_cable_even_armed(profile):
+    # A selected-node restart (the charger/gripper node on the cable) is an
+    # in-flight recovery action: the API passes it to the daemon, which never
+    # refuses it (arming audit D1).
     client = _app(profile, **PERCHED, vehicle=_vehicle(armed=True, in_air=True))
     response = _command(client, "runtime.restart", PARAMETERS["runtime.restart"])
-    assert response["accepted"] is False and "Cable hold" not in str(response)
-    assert "restart" not in [call[0] for call in client.daemon.calls]
+    assert response["accepted"] is True and "Cable hold" not in str(response)
+    assert "restart" in [call[0] for call in client.daemon.calls]
     gate = RuntimeMutationGate(SAFE, profile=profile)
     assert gate.rejection_reason("runtime.restart") is None
 

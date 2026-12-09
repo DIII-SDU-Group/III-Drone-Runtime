@@ -12,6 +12,14 @@ CLI, and persists a successful result to the profile's parameters
 (``/opti_track/pose_relay/body_alignment_{roll,pitch,yaw}_deg``) through the
 configuration server. The relay applies the result at once; the persisted
 values are what it reads on its next start.
+
+Arming is held at III's arming authority from the accepted start until the
+result is persisted, or the session fails or is cancelled (an operation hold,
+``runtime_api/opti_track_calibration/<n>``, ending at
+``CALIBRATION_HOLD_TIMEOUT_S`` at the latest; arming audit C5). The aircraft
+is moved by hand meanwhile. A start is refused, before the relay is asked,
+when the authority is unreachable, and while PX4 reports the aircraft armed or
+in the air or the vehicle state is not known (the mutation gate).
 """
 
 from __future__ import annotations
@@ -57,6 +65,11 @@ ALIGNMENT_PARAMETERS = {
 }
 # The relay publishes once a second while collecting.
 SAMPLE_RATE_HZ = 2.0
+# The calibration's arming hold: the hand-moved collection and the persist.
+CALIBRATION_HOLD_NAME = "opti_track_calibration"
+CALIBRATION_HOLD_REASON = "OptiTrack body-alignment calibration running"
+CALIBRATION_HOLD_TIMEOUT_S = 300.0
+_HOLD_ENDING_STATES = {"idle", "failed", "cancelled"}
 COLLECTING_STALE_AFTER_SECONDS = 3.0
 
 _STATES = {"idle", "collecting", "succeeded", "failed", "cancelled"}
@@ -161,6 +174,25 @@ class OptiTrackCalibrationMonitor:
         self._status: dict[str, Any] | None = None
         self._status_at: datetime | None = None
         self._persisted: dict[str, tuple[bool | None, str]] = {}
+        # The arming hold of the running session: (owner, release), ended
+        # when the session fails, is cancelled or its result is persisted.
+        self._hold: tuple[str, Callable[[str], Any]] | None = None
+
+    def hold_until_done(self, owner: str, release: Callable[[str], Any]) -> None:
+        """Keep this arming hold until the started session ends (persisted, failed or cancelled)."""
+        with self._lock:
+            previous, self._hold = self._hold, (owner, release)
+        if previous is not None:
+            previous[1](previous[0])
+
+    def end_hold(self) -> None:
+        with self._lock:
+            hold, self._hold = self._hold, None
+        if hold is not None:
+            try:
+                hold[1](hold[0])
+            except Exception:  # noqa: BLE001 - the hold ends at its timeout anyway
+                pass
 
     def subscribe(self, node: Any) -> list[Any]:
         if not self.enabled:
@@ -203,6 +235,8 @@ class OptiTrackCalibrationMonitor:
                 persist = True
         if persist:
             self.run_in_background(lambda: self._persist(status))
+        elif status["state"] in _HOLD_ENDING_STATES:
+            self.end_hold()
 
     def _persist(self, status: dict[str, Any]) -> None:
         session = status["session_id"]
@@ -219,6 +253,8 @@ class OptiTrackCalibrationMonitor:
                 outcome = (False, f"the alignment was not saved: {exc}")
         with self._lock:
             self._persisted[session] = outcome
+        # Persisted (or not): the hand-moved session is over.
+        self.end_hold()
         if self.event_log is not None:
             self.event_log.record_command_decision(
                 command_id=CommandId.OPTI_TRACK_CALIBRATION_START.value,
@@ -306,6 +342,7 @@ class OptiTrackCalibrationCommandHandlers:
     event_log: RuntimeEventLog
     profile: str
     mutation_gate: Any | None = None
+    arming_holds: Any | None = None
 
     def register(self, registry: DispatchRegistry) -> None:
         registry.register_action(
@@ -335,6 +372,14 @@ class OptiTrackCalibrationCommandHandlers:
             reason = self.mutation_gate.rejection_reason(request.command_id)
             if reason is not None:
                 return self._reject(request, reason, ErrorCode.FORBIDDEN)
+        if starting and self.arming_holds is not None:
+            unreachable = self.arming_holds.unreachable()
+            if unreachable is not None:
+                return self._reject(
+                    request,
+                    f"arming cannot be held during the calibration: {unreachable}; boot III and try again",
+                    ErrorCode.CONFLICT,
+                )
         service = CALIBRATION_START_SERVICE if starting else CALIBRATION_CANCEL_SERVICE
         try:
             success, message = self.service.call(service)
@@ -342,6 +387,13 @@ class OptiTrackCalibrationCommandHandlers:
             return self._reject(request, str(exc), ErrorCode.HANDLER_UNAVAILABLE)
         if not success:
             return self._reject(request, message, ErrorCode.CONFLICT)
+        if starting and self.arming_holds is not None:
+            owner = self.arming_holds.acquire(
+                CALIBRATION_HOLD_NAME, CALIBRATION_HOLD_REASON, CALIBRATION_HOLD_TIMEOUT_S
+            )
+            self.monitor.hold_until_done(owner, self.arming_holds.release_owner)
+        elif not starting:
+            self.monitor.end_hold()
         self.event_log.record_command_decision(
             command_id=request.command_id,
             request_id=request.request_id,
@@ -399,6 +451,7 @@ def register_opti_track_calibration_command_handlers(
     event_log: RuntimeEventLog,
     profile: str,
     mutation_gate: Any | None = None,
+    arming_holds: Any | None = None,
 ) -> OptiTrackCalibrationCommandHandlers:
     handlers = OptiTrackCalibrationCommandHandlers(
         service=service,
@@ -406,6 +459,7 @@ def register_opti_track_calibration_command_handlers(
         event_log=event_log,
         profile=profile,
         mutation_gate=mutation_gate,
+        arming_holds=arming_holds,
     )
     handlers.register(registry)
     return handlers

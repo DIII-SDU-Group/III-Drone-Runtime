@@ -2,7 +2,10 @@
 holds, so PX4 denies RC and QGroundControl arming for them too, and the
 Runtime keeps refusing its own arming with the same text."""
 
+import logging
 from types import SimpleNamespace
+
+import pytest
 
 from iii_drone_contracts import CommandId
 
@@ -11,6 +14,7 @@ from iii_drone_runtime.api.arming_holds import (
     CUSTOM_OPERATION_SELECTED,
     OP_HOLD,
     OP_RELEASE,
+    ArmingHoldUnavailable,
     RuntimeArmingHolds,
 )
 from iii_drone_runtime.api.clock_sync import parse_chronyc_tracking
@@ -123,12 +127,105 @@ def test_holds_wait_for_the_authority_and_a_lost_hold_is_sent_again():
 def test_writes_hold_arming_while_they_run():
     clock, client = _Clock(), _Client()
     holds = _holds(client, clock)
-    with holds.holding("px4_parameter_baseline", "PX4 parameter baseline being written"):
-        assert holds.wanted() == {"runtime_api/px4_parameter_baseline": "PX4 parameter baseline being written"}
-    assert [r[:2] for r in client.requests] == [
-        (OP_HOLD, "runtime_api/px4_parameter_baseline"),
-        (OP_RELEASE, "runtime_api/px4_parameter_baseline"),
-    ]
+    holds.handle_status(_status([]))
+    with holds.holding("px4_parameter_baseline", "PX4 parameter baseline being written", timeout_s=300.0) as owner:
+        assert owner == "runtime_api/px4_parameter_baseline/1"
+        assert holds.wanted() == {owner: "PX4 parameter baseline being written"}
+    assert [r[:2] for r in client.requests] == [(OP_HOLD, owner), (OP_RELEASE, owner)]
+
+
+def test_overlapping_operations_never_release_each_others_hold():
+    """The defect of a shared name: the first to finish released the other's hold."""
+    clock, client = _Clock(), _Client()
+    holds = _holds(client, clock)
+    holds.handle_status(_status([]))
+    with holds.holding("configuration_write", "first", timeout_s=30.0) as first:
+        with holds.holding("configuration_write", "second", timeout_s=30.0) as second:
+            assert first != second
+        # The second ended; the first still holds.
+        assert holds.wanted() == {first: "first"}
+    assert holds.wanted() == {}
+
+
+class _Records(logging.Handler):
+    """The hold client's log lines (its logger may not propagate to pytest's)."""
+
+    def __init__(self):
+        super().__init__(logging.WARNING)
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append(record.getMessage())
+
+    @property
+    def text(self):
+        return "\n".join(self.lines)
+
+    def clear(self):
+        self.lines = []
+
+
+@pytest.fixture
+def records():
+    handler = _Records()
+    logger = logging.getLogger("iii_drone_runtime.arming_holds")
+    logger.addHandler(handler)
+    yield handler
+    logger.removeHandler(handler)
+
+
+def test_an_operation_hold_ends_at_its_timeout(records):
+    """D7: a hung operation does not keep the aircraft on the ground."""
+    clock, client = _Clock(), _Client()
+    holds = _holds(client, clock)
+    owner = holds.acquire("px4_parameter_baseline", "PX4 parameter baseline being written", 300.0)
+    clock.now += 299.0
+    holds.send_due()
+    assert owner in holds.wanted()
+    clock.now += 1.0
+    holds.send_due()
+    assert owner not in holds.wanted()
+    assert client.requests[-1][:2] == (OP_RELEASE, owner)
+    assert f"the arming hold {owner} (PX4 parameter baseline being written) ended at its operation's timeout" \
+        in records.text
+    # The gate holds have no timeout.
+    holds.set_gate_holds({CLOCK_NOT_SETTLED: "onboard clock is not settled: no NTP"})
+    clock.now += 3600.0
+    holds.send_due()
+    assert "runtime_api/clock_not_settled" in holds.wanted()
+
+
+def test_an_unreachable_authority_is_reported_logged_and_refuses_a_required_hold(records):
+    """The safety finding: pre-arm holds silently not sent. Now: status, WARN, refusal."""
+    clock, client = _Clock(), _Client(ready=False)
+    holds = _holds(client, clock)
+    assert holds.unreachable() == "III's arming authority has not reported (it runs while III is booted)"
+    holds.handle_status(_status([]))
+    assert holds.unreachable() == "III's arming authority's hold service is not available"
+    holds.set_gate_holds({CLOCK_NOT_SETTLED: "onboard clock is not settled: no NTP"})
+    holds.send_due()
+    assert records.text.count("arming is NOT held for runtime_api/clock_not_settled") == 1
+    state = holds.state()
+    assert state["reachable"] is False and state["unsent_for_s"] == 0.0
+    # An operation that needs the hold does not run unheld.
+    ran = []
+    try:
+        with holds.holding("px4_parameter_baseline", "PX4 parameter baseline being written", timeout_s=300.0,
+                           required=True):
+            ran.append(True)
+    except ArmingHoldUnavailable as exc:
+        assert "arming cannot be held for PX4 parameter baseline being written" in str(exc)
+    assert ran == []
+    # Back: logged once, and the holds go out.
+    records.clear()
+    client.ready = True
+    holds.send_due()
+    assert "reachable again" in records.text
+    assert holds.state()["reachable"] is True
+    assert client.requests[-1][:2] == (OP_HOLD, "runtime_api/clock_not_settled")
+    # A status that stops arriving is unreachable too.
+    clock.now += 10.0
+    assert holds.unreachable() == "III's arming authority has not reported for 10 s"
 
 
 def test_other_owners_holds_explain_the_arm_permission():
@@ -137,13 +234,17 @@ def test_other_owners_holds_explain_the_arm_permission():
     holds.handle_status(_status([
         ("system_daemon/px4_log_download", "PX4 log download running"),
         ("runtime_api/clock_not_settled", "onboard clock is not settled: no NTP"),
+        ("runtime_api/cli/deploy_dev/1", "iii deploy dev synchronizing the workspace"),
     ]))
-    assert holds.other_holds() == ["arming held by system_daemon/px4_log_download: PX4 log download running"]
+    # The gate holds carry the gate's own text; every other hold is listed,
+    # the Runtime's own operation holds included.
+    assert holds.other_holds() == [
+        "arming held by system_daemon/px4_log_download: PX4 log download running",
+        "arming held by runtime_api/cli/deploy_dev/1: iii deploy dev synchronizing the workspace",
+    ]
     gate = _gate(vehicle=_vehicle(armed=False, in_air=False))
     gate.other_arming_holds_provider = holds.other_holds
-    assert gate.disabled_reasons(CommandId.PX4_ARM.value) == [
-        "arming held by system_daemon/px4_log_download: PX4 log download running"
-    ]
+    assert gate.disabled_reasons(CommandId.PX4_ARM.value) == holds.other_holds()
     # A stale status says nothing.
     clock.now += 10.0
     assert holds.other_holds() == [] and holds.authority() is None
