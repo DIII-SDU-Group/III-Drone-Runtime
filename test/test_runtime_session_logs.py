@@ -46,3 +46,26 @@ def test_debug_logging_can_be_disabled(tmp_path: Path) -> None:
     logs = RuntimeSessionLogs(tmp_path / "logs")
     with pytest.raises(RuntimeError, match="not enabled"):
         logs.append_debug(source="api", message="trace")
+
+
+def test_session_files_rotate_and_old_sessions_are_pruned(tmp_path):
+    import os
+    import time as _time
+
+    from iii_drone_runtime.api import session_logs
+
+    sessions = tmp_path / "logs" / "sessions"
+    for index in range(5):
+        old = sessions / f"runtime-old{index}"
+        old.mkdir(parents=True)
+        (old / "runtime-api.jsonl").write_text("{}\n")
+        os.utime(old, (_time.time() - 1000 + index, _time.time() - 1000 + index))
+    removed = session_logs.prune_sessions(sessions, keep=3)
+    assert sorted(removed) == ["runtime-old0", "runtime-old1"]
+
+    logs = RuntimeSessionLogs(tmp_path / "logs", max_file_bytes=200)
+    for _ in range(10):
+        logs.append({"category": "x", "message": "y" * 40})
+    current = logs.session_root / "runtime-api.jsonl"
+    rotated = logs.session_root / "runtime-api.1.jsonl"
+    assert rotated.is_file() and current.stat().st_size < 400

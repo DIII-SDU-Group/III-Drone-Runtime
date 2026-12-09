@@ -22,19 +22,74 @@ def _record(event: Any) -> dict[str, Any]:
     return value
 
 
+# Rotation: each session file holds at most MAX_FILE_BYTES (the older half is
+# moved to ``<name>.1.jsonl``, replacing the previous one); at each start only
+# the newest KEEP_SESSIONS sessions within KEEP_BYTES are kept. The system
+# daemon copies the newest session's events into each flight record
+# (docs/flight-data.md "Operator commands"), so nothing a flight needs lives
+# only here.
+MAX_FILE_BYTES = 20_000_000
+KEEP_SESSIONS = 50
+KEEP_BYTES = 200_000_000
+
+
+def prune_sessions(sessions: Path, *, keep: int = KEEP_SESSIONS, keep_bytes: int = KEEP_BYTES) -> list[str]:
+    """Delete the oldest session directories beyond ``keep`` or ``keep_bytes``."""
+    try:
+        entries = [entry for entry in sessions.iterdir() if entry.is_dir() and not entry.is_symlink()]
+    except OSError:
+        return []
+
+    def modified(entry: Path) -> float:
+        try:
+            return entry.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    def size(entry: Path) -> int:
+        total = 0
+        for item in entry.iterdir():
+            try:
+                total += item.stat().st_size
+            except OSError:
+                continue
+        return total
+
+    removed = []
+    total = 0
+    for index, entry in enumerate(sorted(entries, key=modified, reverse=True)):
+        total += size(entry)
+        if index < keep and total <= keep_bytes:
+            continue
+        for item in entry.iterdir():
+            try:
+                item.unlink()
+            except OSError:
+                pass
+        try:
+            entry.rmdir()
+            removed.append(entry.name)
+        except OSError:
+            pass
+    return removed
+
+
 class RuntimeSessionLogs:
     """Append runtime events immediately to a normal writable session directory.
 
     The prototype Pi has no release receiver or clock authority. Event logging
     must therefore never wait for a signed clock state or durable flush token.
+    Bounded: see ``MAX_FILE_BYTES`` and ``prune_sessions``.
     """
 
-    def __init__(self, root: Path, *, debug_enabled: bool = False) -> None:
+    def __init__(self, root: Path, *, debug_enabled: bool = False, max_file_bytes: int = MAX_FILE_BYTES) -> None:
         self.root = root
         self.debug_enabled = debug_enabled
+        self.max_file_bytes = max_file_bytes
         self.session_id = f"runtime-{uuid4().hex[:24]}"
         self.session_root = root / "sessions" / self.session_id
         self.session_root.mkdir(parents=True, exist_ok=True)
+        prune_sessions(root / "sessions", keep=KEEP_SESSIONS)
         self._closed = False
 
     def append(self, event: Any) -> None:
@@ -66,6 +121,11 @@ class RuntimeSessionLogs:
 
     def _append(self, source: str, record: Mapping[str, Any]) -> None:
         path = self.session_root / f"{source}.jsonl"
+        try:
+            if path.stat().st_size >= self.max_file_bytes:
+                path.replace(self.session_root / f"{source}.1.jsonl")
+        except OSError:
+            pass
         with path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
 
