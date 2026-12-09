@@ -248,6 +248,49 @@ def _validate_transaction_result(value: dict[str, Any]) -> None:
             )
 
 
+DEFAULT_SYNC_RESULT_SCHEMA = "iii.configuration-default-sync-result/v1"
+
+
+def _validate_default_sync_result(value: dict[str, Any]) -> None:
+    fields = {
+        "schema",
+        "ok",
+        "status",
+        "reason",
+        "runtime_profile",
+        "set",
+        "snapshot",
+        "selected",
+        "live",
+        "pending",
+        "not_running",
+        "restored",
+        "revision",
+        "transaction",
+    }
+    if set(value) != fields or value.get("schema") != DEFAULT_SYNC_RESULT_SCHEMA:
+        raise RuntimeError("default parameter set sync result fields are invalid")
+    if (
+        not isinstance(value["ok"], bool)
+        or not isinstance(value["selected"], bool)
+        or not isinstance(value["status"], str)
+        or any(
+            not isinstance(value[name], list)
+            or not all(isinstance(item, str) for item in value[name])
+            for name in ("live", "pending", "not_running")
+        )
+        or (value["snapshot"] is not None and not isinstance(value["snapshot"], str))
+        or (value["restored"] is not None and not isinstance(value["restored"], bool))
+        or isinstance(value["revision"], bool)
+        or not isinstance(value["revision"], int)
+    ):
+        raise RuntimeError("default parameter set sync result values are invalid")
+    if value["transaction"] is not None:
+        if not isinstance(value["transaction"], dict):
+            raise RuntimeError("default parameter set sync transaction is invalid")
+        _validate_transaction_result(value["transaction"])
+
+
 def _validate_journal_batch(value: dict[str, Any]) -> None:
     fields = {
         "schema",
@@ -441,6 +484,8 @@ class ConfigurationServerAdapter(Protocol):
 
     def activate_pending_boot_parameters(self) -> dict[str, Any]: ...
 
+    def sync_default_parameter_set(self, document: dict[str, Any]) -> dict[str, Any]: ...
+
 
 class UnavailableConfigurationServerAdapter:
     def manifest(self) -> ConfigurationManifest:
@@ -481,6 +526,10 @@ class UnavailableConfigurationServerAdapter:
         raise ConfigurationServerUnavailable("configuration server is unavailable")
 
     def activate_pending_boot_parameters(self) -> dict[str, Any]:
+        raise ConfigurationServerUnavailable("configuration server is unavailable")
+
+    def sync_default_parameter_set(self, document: dict[str, Any]) -> dict[str, Any]:
+        del document
         raise ConfigurationServerUnavailable("configuration server is unavailable")
 
 
@@ -782,6 +831,26 @@ class RosConfigurationServerAdapter:
             message=str(response.message) if getattr(response, "message", "") else None,
         )
 
+    def sync_default_parameter_set(self, document: dict[str, Any]) -> dict[str, Any]:
+        """The server's one-batch write of the living default set (``iii config sync``)."""
+
+        service = self._call_service(
+            "ApplyConfigurationTransaction",
+            "sync_default_parameter_set",
+            response_timeout_sec=CONFIGURATION_TRANSACTION_TIMEOUT_SECONDS,
+        )
+        service_request = service["request"]
+        service_request.request_json = _canonical_json(document)
+        response = service["call"](service_request)
+        if not response.result_json:
+            raise RuntimeError(response.message or "the default parameter set sync failed")
+        result = _decode_canonical_object(
+            response.result_json, label="default parameter set sync result"
+        )
+        _validate_default_sync_result(result)
+        self._invalidate_manifest()
+        return result
+
     def activate_pending_boot_parameters(self) -> dict[str, Any]:
         service = self._call_service(
             "ActivatePendingBootParameters",
@@ -895,7 +964,9 @@ class ConfigurationPermissionGate:
         self.vehicle_state_provider = vehicle_state_provider
         self.profile = profile
 
-    def mutating_permission(self, *, constant: bool = False) -> ConfigurationPermission:
+    def activity_reasons(self) -> list[str]:
+        """Why no configuration write may run now, apart from the vehicle state."""
+
         reasons: list[str] = []
         mission = self.mission_state_provider()
         operation = self.operation_state_provider()
@@ -911,6 +982,10 @@ class ConfigurationPermissionGate:
             reasons.append(
                 "configuration writes are disabled while a custom operation action is active"
             )
+        return reasons
+
+    def mutating_permission(self, *, constant: bool = False) -> ConfigurationPermission:
+        reasons = self.activity_reasons()
         if self.profile not in {"sim", "hil"}:
             vehicle = self.vehicle_state_provider()
             if vehicle.source_availability != SourceAvailability.AVAILABLE:
@@ -1086,6 +1161,35 @@ class ConfigurationRuntimeController:
         ):
             self.revision_sink(response)
         return response
+
+    def sync_default_parameter_set(self, document: dict[str, Any]) -> dict[str, Any]:
+        """Write the living default set through the server and publish the revision.
+
+        The caller has applied the vehicle gate (``configuration_sync``).
+        """
+
+        result = self.adapter.sync_default_parameter_set(document)
+        transaction = result.get("transaction") or {}
+        if (
+            result.get("ok")
+            and transaction.get("status") in {"committed", "recovered-commit"}
+            and not transaction.get("idempotent_replay")
+            and self.revision_sink is not None
+        ):
+            self.revision_sink(
+                ConfigurationApplyResponse(
+                    ok=True,
+                    results=[],
+                    status=self.adapter.manifest().status,
+                    session_id=transaction.get("session_id"),
+                    transaction_id=transaction.get("transaction_id"),
+                    revision=transaction.get("revision"),
+                    transaction_status=transaction.get("status"),
+                )
+            )
+        elif self.state_sink is not None:
+            self.state_sink()
+        return result
 
     def save_snapshot(self, request: SnapshotSaveRequest) -> SnapshotOperationResponse:
         return self._mutating_snapshot_operation(
