@@ -1718,6 +1718,8 @@ def _parameter_value_type(value: str) -> ParameterValueType:
         return ParameterValueType.FLOAT_ARRAY
     if normalized == "string_array":
         return ParameterValueType.STRING_ARRAY
+    if normalized == "bool_array":
+        return ParameterValueType.BOOL_ARRAY
     if normalized == "bool":
         return ParameterValueType.BOOL
     if normalized == "float":

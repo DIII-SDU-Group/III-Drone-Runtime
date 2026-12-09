@@ -933,6 +933,35 @@ def test_configuration_server_payload_is_normalized_without_local_parameter_file
     assert manifest.status.configuration_divergent is True
 
 
+@pytest.mark.parametrize(
+    "schema_type, value, expected",
+    [
+        ("bool", True, ParameterValueType.BOOL),
+        ("int", 3, ParameterValueType.INTEGER),
+        ("float", 3.0, ParameterValueType.FLOAT),
+        ("string", "map", ParameterValueType.STRING),
+        ("bool_array", [True, False], ParameterValueType.BOOL_ARRAY),
+        ("int_array", [1, 2], ParameterValueType.INTEGER_ARRAY),
+        ("float_array", [1.0, 2.5], ParameterValueType.FLOAT_ARRAY),
+        ("string_array", ["a"], ParameterValueType.STRING_ARRAY),
+    ],
+)
+def test_every_schema_type_maps_to_its_manifest_value_type(schema_type, value, expected):
+    # The GUI edits by value_type; a schema type without its own manifest
+    # type would be edited as a string.
+    manifest = _manifest_from_configuration_server_payload(
+        raw_manifest={"control": {"p": {"type": schema_type, "value": value}}},
+        declared_parameters={"/control/p": ["/controller"]},
+        current_snapshot_id=None,
+        default_snapshot_id=None,
+        available_snapshots=[],
+    )
+
+    parameter = manifest.nodes[0].groups[0].parameters[0]
+    assert parameter.value_type == expected
+    assert parameter.current_value == value
+
+
 def test_configuration_apply_returns_per_parameter_results_and_unsaved_state():
     adapter = _FakeConfigurationServer()
     client = _client(adapter)
