@@ -41,7 +41,10 @@ def _reserved_ros_domains() -> set[int]:
 
 
 def _take_private_ros_domain() -> None:
-    if _ros_os.environ.get("III_ROS_TEST_DOMAIN_ISOLATED") == "1":
+    # A pytest-xdist worker inherits the controller's environment, domain
+    # included, so it always takes one of its own: parallel workers never
+    # share a graph. Otherwise an already isolated process keeps its domain.
+    if _ros_os.environ.get("III_ROS_TEST_DOMAIN_ISOLATED") == "1" and not _ros_os.environ.get("PYTEST_XDIST_WORKER"):
         return
     try:
         import domain_coordinator
