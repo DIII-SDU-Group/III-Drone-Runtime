@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from threading import Thread
+from threading import Lock, Thread
 import time
 
 from fastapi.testclient import TestClient
@@ -66,10 +66,27 @@ def test_ros_service_adapter_waits_for_existing_executor_without_spinning_node()
         Request = _Request
 
     class _Future:
-        callback = None
+        # Like an rclpy Future: a callback added after completion runs at once.
+        # (The completing thread can win the race against add_done_callback on
+        # a loaded host; the old fake then called None.)
+        def __init__(self):
+            self._lock = Lock()
+            self._done = False
+            self._callbacks = []
 
         def add_done_callback(self, callback):
-            self.callback = callback
+            with self._lock:
+                if not self._done:
+                    self._callbacks.append(callback)
+                    return
+            callback(self)
+
+        def set_done(self):
+            with self._lock:
+                self._done = True
+                callbacks, self._callbacks = self._callbacks, []
+            for callback in callbacks:
+                callback(self)
 
         def result(self):
             return "stored"
@@ -85,7 +102,7 @@ def test_ros_service_adapter_waits_for_existing_executor_without_spinning_node()
 
             def complete():
                 time.sleep(0.01)
-                future.callback(future)
+                future.set_done()
 
             Thread(target=complete).start()
             return future
@@ -98,7 +115,7 @@ def test_ros_service_adapter_waits_for_existing_executor_without_spinning_node()
 
     adapter = RosPowerlineOverviewServiceAdapter(node_provider=lambda: _Node())
 
-    assert adapter._call(_Service, "/overview", timeout_sec=0.2, timeout_s=5) == "stored"
+    assert adapter._call(_Service, "/overview", timeout_sec=5.0, timeout_s=5) == "stored"
 
 
 class _VehicleStateProvider:
