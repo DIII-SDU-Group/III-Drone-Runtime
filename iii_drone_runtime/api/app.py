@@ -1141,9 +1141,12 @@ def create_app(
         evidence for missions that require those capabilities; for a mission
         that does not (the flight-basics missions) they stay advisory. A mode
         whose mission starts it on the ground needs the aircraft ready to arm
-        instead of armed and airborne.
+        instead of armed and airborne. PX4's arming checks gate only arming:
+        an armed or airborne aircraft starts without them (a hold at the
+        arming authority fails them in flight too).
         """
         required = mission_required_capabilities(state)
+        armed_or_airborne = vehicle.armed is True or vehicle.in_air is True
         scoped = []
         for item in items:
             capability = PREFLIGHT_ITEM_CAPABILITIES.get(item.key)
@@ -1153,6 +1156,14 @@ def create_app(
                     "detail": "; ".join(filter(None, [
                         item.detail,
                         f"advisory: the selected mission does not require {capability}",
+                    ])),
+                })
+            if item.key == "arming_checks" and armed_or_airborne and item.hard_gate:
+                item = item.model_copy(update={
+                    "hard_gate": False,
+                    "detail": "; ".join(filter(None, [
+                        item.detail,
+                        "advisory: PX4 arming checks gate only a start from the ground",
                     ])),
                 })
             scoped.append(item)

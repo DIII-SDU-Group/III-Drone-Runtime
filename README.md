@@ -130,7 +130,9 @@ unreadable counts as false) may start there from a disarmed aircraft landed
 off the cable, and the mission arms it: the preflight then requires "Aircraft
 ready to arm" (disarmed, landed, PX4 arming checks passed) instead of "Aircraft
 armed and airborne". Other modes, and every mode of the other profiles, start
-airborne as before.
+airborne as before. PX4's arming checks gate only a start from the ground:
+for an armed or airborne aircraft the "PX4 arming checks" item is advisory
+(an arming hold fails them in flight too, e.g. right after a mode change).
 
 Runtime lifecycle commands are refused in flight by the system daemon, for
 every entry point alike (docs/supervision-and-process-management.md 7.1): on

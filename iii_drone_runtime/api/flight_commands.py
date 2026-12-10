@@ -419,8 +419,14 @@ class FlightCommandGate:
         # ended from Custom Operation leaves it selected. Armed on the ground
         # it holds a hover setpoint at ground level: the motors spool up and
         # PX4 believes it is flying. Arming on a cable is the cable take-off.
+        # While armed Custom Operation is a flight mode like any other: no
+        # hold, which would only fail PX4's arming checks in flight.
         awareness = self.awareness_state_provider() if self.awareness_state_provider else None
-        if vehicle.nav_state == "custom_operation" and not (awareness is not None and awareness.on_cable is True):
+        if (
+            vehicle.nav_state == "custom_operation"
+            and vehicle.armed is not True
+            and not (awareness is not None and awareness.on_cable is True)
+        ):
             holds[CUSTOM_OPERATION_SELECTED] = (
                 "Custom Operation is still selected from the last flight; select Hold (iii px4 hold) before arming"
             )

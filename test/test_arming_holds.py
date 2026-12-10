@@ -109,6 +109,33 @@ def test_the_gate_holds_follow_the_gates_and_are_refreshed():
     assert holds.wanted() == {}
 
 
+def test_custom_operation_in_flight_holds_nothing():
+    # Armed, Custom Operation is a flight mode: a hold would fail PX4's
+    # arming checks in flight and block the next in-air mission start.
+    clock, client = _Clock(), _Client()
+    holds = _holds(client, clock)
+    flying = _gate(vehicle=_vehicle(armed=True, in_air=True, nav_state="custom_operation"))
+    assert flying.arming_hold_reasons() == {}
+    holds.set_gate_holds(flying.arming_hold_reasons())
+    assert client.requests == []
+
+
+def test_the_hold_is_released_once_custom_operation_is_left_on_the_ground():
+    clock, client = _Clock(), _Client()
+    holds = _holds(client, clock)
+    landed = _gate(vehicle=_vehicle(armed=False, in_air=False, nav_state="custom_operation"))
+    holds.set_gate_holds(landed.arming_hold_reasons())
+    assert client.requests == [(OP_HOLD, "runtime_api/custom_operation_selected", CUSTOM_OPERATION_TEXT, 10.0)]
+    # Hold selected: the next sync releases it at once, not at its ttl.
+    in_hold = _gate(vehicle=_vehicle(armed=False, in_air=False, nav_state="hold"))
+    holds.set_gate_holds(in_hold.arming_hold_reasons())
+    assert client.requests[-1] == (OP_RELEASE, "runtime_api/custom_operation_selected", "", 0.0)
+    assert holds.wanted() == {}
+    # Armed again (in flight) in Custom Operation: no new hold.
+    holds.set_gate_holds(_gate(vehicle=_vehicle(nav_state="custom_operation")).arming_hold_reasons())
+    assert len(client.requests) == 2
+
+
 def test_holds_wait_for_the_authority_and_a_lost_hold_is_sent_again():
     clock, client = _Clock(), _Client(ready=False)
     holds = _holds(client, clock)

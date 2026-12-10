@@ -16,8 +16,11 @@ from test_opti_track_profile import (
     _Catalog,
     _client,
     _Mission,
+    _mission,
     _ModeAdapter,
     _on_ground,
+    _ready_vision,
+    _Vehicle,
 )
 
 FIELD_AND_INSPECTION = {
@@ -85,6 +88,32 @@ def test_other_modes_and_capability_missions_still_start_airborne_only(catalog_i
     assert response["accepted"] is False
     assert response["message"].startswith(GROUND_START_REJECTION)
     assert modes.requests == []
+
+
+@pytest.mark.parametrize("profile", ["real", "sim"])
+def test_px4_arming_checks_gate_only_an_aircraft_on_the_ground(profile):
+    airborne = _items(_client(profile=profile, vehicle=_Vehicle(_ready_vision(), arming_checks_passed=False),
+                              mission=_selected("field-hover"), catalog=_Catalog(FIELD_AND_INSPECTION)))
+    assert airborne["arming_checks"]["passed"] is False
+    assert airborne["arming_checks"]["hard_gate"] is False
+    assert "gate only a start from the ground" in airborne["arming_checks"]["detail"]
+
+    landed = _items(_client(profile=profile, vehicle=_on_ground(arming_checks_passed=False),
+                            mission=_selected("field-hover"), catalog=_Catalog(FIELD_AND_INSPECTION)))
+    assert landed["arming_checks"]["hard_gate"] is True
+
+
+def test_an_airborne_mission_starts_while_a_hold_fails_px4_arming_checks():
+    # Just after Custom Operation, in Hold: a hold at the arming authority
+    # still fails PX4's arming checks, which gate only arming.
+    modes = _ModeAdapter()
+    client = _client(vehicle=_Vehicle(_ready_vision(), arming_checks_passed=False),
+                     mission=_mission("opti-track-cycle"), mode_adapter=modes)
+
+    response = _activate(client, "ot_cycle_takeoff")
+
+    assert response["accepted"] is True, response
+    assert modes.requests
 
 
 def test_unknown_required_capabilities_keep_every_gate():
