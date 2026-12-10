@@ -25,6 +25,7 @@ from iii_drone_contracts import (
 
 from .dispatch import DispatchRegistry
 from .events import RuntimeEventLog
+from ..ros_sampling import create_batched_subscription
 
 
 def _utc_now() -> datetime:
@@ -89,7 +90,7 @@ class DroneAwarenessCache:
         except Exception as exc:
             self._unavailable_reason = f"CombinedDroneAwareness message unavailable: {exc}"
             return None
-        return node.create_subscription(CombinedDroneAwareness, self.topic, self.handle_message, 10)
+        return create_batched_subscription(node, CombinedDroneAwareness, self.topic, self.handle_message, 10)
 
     def handle_message(self, message: Any, *, now: datetime | None = None) -> None:
         self._latest_message = message
@@ -250,6 +251,9 @@ class FlightCommandGate:
         transition_tracker: ControlTransitionTracker,
         hold_reconciler: "HoldInterruptionReconciler | None" = None,
         awareness_state_provider: Callable[[], DroneAwarenessState] | None = None,
+        clock_state_provider: Callable[[], Any] | None = None,
+        disarmed_activation_provider: Callable[[Any, str], bool] | None = None,
+        other_arming_holds_provider: Callable[[], list[str]] | None = None,
     ):
         self.vehicle_state_provider = vehicle_state_provider
         self.system_state_provider = system_state_provider
@@ -258,12 +262,19 @@ class FlightCommandGate:
         self.transition_tracker = transition_tracker
         self.hold_reconciler = hold_reconciler
         self.awareness_state_provider = awareness_state_provider
+        self.clock_state_provider = clock_state_provider
+        # (mission state, mode key) -> whether that mode may start from a
+        # disarmed, landed aircraft. Without it every mission starts airborne.
+        self.disarmed_activation_provider = disarmed_activation_provider
+        # The arming authority's holds of other owners (a PX4 log download,
+        # ...): PX4 denies arming for them, so the arm permission says why.
+        self.other_arming_holds_provider = other_arming_holds_provider
 
     def disabled_reasons(self, command_id: str, *, mode_key: str | None = None) -> list[str]:
         if command_id == CommandId.PX4_HOLD.value:
             return self._hold_reasons()
         if command_id == CommandId.PX4_ARM.value:
-            return self._base_flight_reasons()
+            return self._base_flight_reasons() + self._arm_reasons()
         if command_id == CommandId.PX4_TAKEOFF.value:
             return self._base_flight_reasons() + self._takeoff_reasons()
         if command_id == CommandId.PX4_LAND.value:
@@ -298,6 +309,13 @@ class FlightCommandGate:
             if outcome is not None:
                 status, message = outcome
                 self.transition_tracker.complete(status=status, message=message)
+        if self.hold_reconciler is not None and (
+            transition is None or transition.status not in {"transitioning", "stopping"}
+        ):
+            vehicle = self.vehicle_state_provider.state()
+            self.hold_reconciler.reconcile(
+                hold_confirmed=_mode_label(vehicle.nav_state or vehicle.flight_mode) == "hold"
+            )
         state = self.transition_tracker.control_state(command_permissions=self.command_permissions())
         if self.hold_reconciler is not None:
             state.latest["hold_interruption_warnings"] = self.hold_reconciler.warnings()
@@ -307,9 +325,16 @@ class FlightCommandGate:
 
     def _transition_outcome(self, transition: ControlTransition) -> tuple[str, str] | None:
         if transition.target == "custom_operation":
-            operation = self.operation_state_provider()
-            operation_active = operation.latest.get("operation_active") is True or bool(operation.active_operation_id)
-            if operation_active:
+            # Mode activation precedes maneuver submission. An idle Custom
+            # Operation mode is a successful transition; a retained maneuver
+            # record cannot prove that PX4 currently owns that mode.
+            vehicle = self.vehicle_state_provider.state()
+            if (
+                vehicle.freshness == "fresh"
+                and vehicle.source_availability == "available"
+                and vehicle.nav_state == "custom_operation"
+                and vehicle.failsafe is False
+            ):
                 return "active", "Custom Operation mode confirmed"
             if transition.timed_out():
                 return "timed_out", "Custom Operation mode was not confirmed before the transition timeout"
@@ -381,11 +406,62 @@ class FlightCommandGate:
             return []
         return [transport.get("degraded_reason") or "PX4 command transport is unavailable"]
 
+    def arming_hold_reasons(self) -> dict[str, str]:
+        """The pre-arm gates that are also holds at III's arming authority
+        (``arming_holds``), so PX4 denies RC and QGroundControl arming for
+        them too: hold name -> reason (the same text as the Runtime's own
+        refusal)."""
+        from .arming_holds import CLOCK_NOT_SETTLED, CUSTOM_OPERATION_SELECTED
+
+        vehicle = self.vehicle_state_provider.state()
+        holds: dict[str, str] = {}
+        # PX4 reselects the last armable mode on disarm, so a flight that
+        # ended from Custom Operation leaves it selected. Armed on the ground
+        # it holds a hover setpoint at ground level: the motors spool up and
+        # PX4 believes it is flying. Arming on a cable is the cable take-off.
+        # While armed Custom Operation is a flight mode like any other: no
+        # hold, which would only fail PX4's arming checks in flight.
+        awareness = self.awareness_state_provider() if self.awareness_state_provider else None
+        if (
+            vehicle.nav_state == "custom_operation"
+            and vehicle.armed is not True
+            and not (awareness is not None and awareness.on_cable is True)
+        ):
+            holds[CUSTOM_OPERATION_SELECTED] = (
+                "Custom Operation is still selected from the last flight; select Hold (iii px4 hold) before arming"
+            )
+        clock = self.clock_state_provider() if self.clock_state_provider else None
+        if clock is not None and clock.applicable and not clock.settled:
+            holds[CLOCK_NOT_SETTLED] = f"onboard clock is not settled: {clock.detail}"
+        return holds
+
+    def _arm_reasons(self) -> list[str]:
+        vehicle = self.vehicle_state_provider.state()
+        reasons = []
+        if vehicle.arming_checks_passed is not True:
+            reasons.append("PX4 arming checks have not passed")
+        reasons.extend(self.arming_hold_reasons().values())
+        if self.other_arming_holds_provider is not None:
+            try:
+                reasons.extend(self.other_arming_holds_provider())
+            except Exception:  # the reasons never fail the permission
+                pass  # silent: a status read never fails; the fallback stands in
+        return reasons
+
     def _takeoff_reasons(self) -> list[str]:
         vehicle = self.vehicle_state_provider.state()
+        reasons = []
         if vehicle.armed is not True:
-            return ["takeoff requires the vehicle to already be armed"]
-        return []
+            reasons.append("takeoff requires the vehicle to already be armed")
+        # A PX4 take-off climbs straight up against a closed gripper; the
+        # cable take-off is the only way off a cable.
+        awareness = self.awareness_state_provider() if self.awareness_state_provider else None
+        if awareness is not None and awareness.on_cable is True:
+            cable = "" if awareness.on_cable_id is None else f" {awareness.on_cable_id}"
+            reasons.append(
+                f"PX4 takeoff is disabled while the vehicle is on cable{cable}; use the cable takeoff"
+            )
+        return reasons
 
     def _land_reasons(self) -> list[str]:
         vehicle = self.vehicle_state_provider.state()
@@ -397,10 +473,11 @@ class FlightCommandGate:
         reasons = self._system_running_reasons()
         vehicle = self.vehicle_state_provider.state()
         mission = self.mission_state_provider()
-        if vehicle.armed is not True:
-            reasons.append("mission activation requires the vehicle to be armed")
-        if vehicle.in_air is not True:
-            reasons.append("mission activation requires the vehicle to be in flight")
+        if not self.disarmed_ground_start(vehicle, mission, mode_key or mission.latest.get("owned_mode")):
+            if vehicle.armed is not True:
+                reasons.append("mission activation requires the vehicle to be armed")
+            if vehicle.in_air is not True:
+                reasons.append("mission activation requires the vehicle to be in flight")
         awareness = self.awareness_state_provider() if self.awareness_state_provider else None
         if awareness is not None and awareness.on_cable is True:
             if awareness.on_cable_id is None:
@@ -441,6 +518,16 @@ class FlightCommandGate:
         reasons.extend(mission.latest.get("activation_rejections", []))
         reasons.extend(mission.latest.get("overview_rejections", []))
         return _deduplicate(reasons)
+
+    def disarmed_ground_start(self, vehicle: Any, mission: Any, mode_key: str | None) -> bool:
+        """The mode may start from this disarmed, landed aircraft (the mission arms it)."""
+        return bool(
+            self.disarmed_activation_provider is not None
+            and mode_key
+            and vehicle.armed is False
+            and vehicle.in_air is False
+            and self.disarmed_activation_provider(mission, mode_key)
+        )
 
     def _custom_operation_activation_reasons(self) -> list[str]:
         reasons = self._system_running_reasons()
@@ -497,11 +584,13 @@ class Px4NavStateModeAdapter(ControlModeCommandAdapter):
         node_provider: Callable[[], Any | None],
         custom_operation_mode_id_provider: Callable[[], int | None],
         mission_mode_id_provider: Callable[[str], int | None] | None = None,
+        target_system: int = 1,
         repeat_count: int = 5,
     ):
         self.node_provider = node_provider
         self.custom_operation_mode_id_provider = custom_operation_mode_id_provider
         self.mission_mode_id_provider = mission_mode_id_provider
+        self.target_system = target_system
         self.repeat_count = repeat_count
         self._publisher = None
 
@@ -546,7 +635,7 @@ class Px4NavStateModeAdapter(ControlModeCommandAdapter):
             message.timestamp = int(node.get_clock().now().nanoseconds / 1000)
             message.command = VehicleCommand.VEHICLE_CMD_SET_NAV_STATE
             message.param1 = float(mode_id)
-            message.target_system = 1
+            message.target_system = self.target_system
             message.target_component = 1
             message.source_system = 255
             message.source_component = 0
@@ -559,6 +648,7 @@ class Px4NavStateModeAdapter(ControlModeCommandAdapter):
             "target": target,
             "mode_key": mode_key,
             "mode_id": mode_id,
+            "target_system": self.target_system,
             "repeat_count": max(1, self.repeat_count),
         }
 
@@ -639,24 +729,7 @@ class HoldInterruptionReconciler:
 
         still_active = [owner for owner in pending.interrupted_owners if owner in self._active_owners()]
         if hold_confirmed and not still_active:
-            if not pending.completed:
-                self._pending = replace(pending, completed=True)
-                for owner in pending.interrupted_owners:
-                    self._completed_by_owner[owner] = self._pending
-                self._persist_completed()
-                if pending.interrupted_owners:
-                    self.event_log.append(
-                        OperatorEvent(
-                            event_id=str(uuid.uuid4()),
-                            source=EventSource.RUNTIME,
-                            category="control_owner_terminated",
-                            severity="info",
-                            message="PX4 Hold confirmed and autonomous control ownership cleared",
-                            request_id=pending.request_id,
-                            command_id=pending.command_id,
-                            details={"interrupted_owners": list(pending.interrupted_owners)},
-                        )
-                    )
+            self._complete_pending(pending)
             return "terminated", "PX4 Hold confirmed; autonomous action stopped and mission ownership cleared"
         if transition_timed_out:
             if not hold_confirmed:
@@ -667,6 +740,43 @@ class HoldInterruptionReconciler:
             owners = ", ".join(still_active)
             return "stopping", f"PX4 Hold confirmed; safely stopping active owner(s): {owners}"
         return None
+
+    def reconcile(self, *, hold_confirmed: bool) -> None:
+        """Complete a pending Hold from observed state after its transition window.
+
+        The control transition is judged within a bounded window, but PX4 Hold
+        confirmation or the interrupted owner's release can land just after it
+        (for example a late DO_SET_MODE acknowledgement or a mission status
+        update). The interruption record must still become complete once the
+        evidence is observed; the transition keeps its timed-out history.
+        """
+        pending = self._pending
+        if pending is None or pending.completed or not hold_confirmed:
+            return
+        if any(owner in self._active_owners() for owner in pending.interrupted_owners):
+            return
+        self._complete_pending(pending)
+
+    def _complete_pending(self, pending: HoldInterruption) -> None:
+        if pending.completed:
+            return
+        self._pending = replace(pending, completed=True)
+        for owner in pending.interrupted_owners:
+            self._completed_by_owner[owner] = self._pending
+        self._persist_completed()
+        if pending.interrupted_owners:
+            self.event_log.append(
+                OperatorEvent(
+                    event_id=str(uuid.uuid4()),
+                    source=EventSource.RUNTIME,
+                    category="control_owner_terminated",
+                    severity="info",
+                    message="PX4 Hold confirmed and autonomous control ownership cleared",
+                    request_id=pending.request_id,
+                    command_id=pending.command_id,
+                    details={"interrupted_owners": list(pending.interrupted_owners)},
+                )
+            )
 
     def state(self) -> dict[str, Any] | None:
         """Return durable, typed evidence for the latest explicit Hold request."""
@@ -704,7 +814,7 @@ class HoldInterruptionReconciler:
             return
         try:
             payload = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
+        except (FileNotFoundError, json.JSONDecodeError, OSError):  # silent: absent or unreadable; the fallback stands in
             return
         owners = payload.get("owners") if isinstance(payload, dict) else None
         if not isinstance(owners, dict):
@@ -987,7 +1097,7 @@ def _mission_mode(mission: Any, mode_key: str | None) -> Any | None:
 def _drone_location_label(value: Any) -> str:
     try:
         numeric = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return "unknown"
     return {
         0: "unknown",
@@ -1000,14 +1110,14 @@ def _drone_location_label(value: Any) -> str:
 def _optional_int(value: Any) -> int | None:
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return None
 
 
 def _optional_float(value: Any) -> float | None:
     try:
         return float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return None
 
 
@@ -1029,7 +1139,7 @@ def _external_mode_selectability_reason(vehicle: Any, *, mode_id: int, label: st
 def _px4_input_qos():
     try:
         from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
-    except ImportError:
+    except ImportError:  # silent: not installed in this environment; the fallback stands in
         return 10
     return QoSProfile(
         history=HistoryPolicy.KEEP_LAST,

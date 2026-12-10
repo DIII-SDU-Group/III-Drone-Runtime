@@ -25,10 +25,20 @@ from iii_drone_contracts import (
 )
 from iii_drone_contracts.envelopes import Freshness, SourceAvailability
 
+from ..ros_sampling import create_batched_subscription, create_periodic, create_sampled_subscription
 from ..ros_services import create_reentrant_client
+from .perception import HELD_POWERLINE_ESTIMATES, powerline_estimate_label
 
 from iii_drone_runtime.geometry import Quaternion, quaternion_multiply, quaternion_to_euler
 
+
+class _NoLiveLines:
+    """A live Powerline without lines (the mapper holds its lines)."""
+
+    lines: tuple[Any, ...] = ()
+
+
+_NO_LIVE_LINES = _NoLiveLines()
 
 STORED_POWERLINE_OVERVIEW_SERVICE = "/mission/powerline_overview_provider/get_powerline_overview"
 
@@ -108,7 +118,6 @@ class RuntimeMapAggregator:
         self._stored_overview_request_pending = False
         self._live_powerline_publisher_available = False
         self._tf_buffer: Any | None = None
-        self._tf_listener: Any | None = None
 
     def subscribe(self, node: Any) -> list[Any]:
         try:
@@ -116,20 +125,23 @@ class RuntimeMapAggregator:
             from nav_msgs.msg import Path
             from iii_drone_interfaces.msg import CombinedDroneAwareness, Powerline, PylonOverviewStatus, Target
             from iii_drone_interfaces.srv import GetPowerlineOverview
-        except Exception:
+        except Exception:  # silent: not installed in this environment; the fallback stands in
             return []
         created = [
-            node.create_subscription(
+            create_batched_subscription(
+                node,
                 CombinedDroneAwareness,
                 "/control/maneuver_controller/combined_drone_awareness",
                 self.handle_combined_drone_awareness,
                 10,
             ),
-            node.create_subscription(Target, "/control/maneuver_controller/target", self.handle_target, 10),
-            node.create_subscription(PoseStamped, "/control/trajectory_controller/target_pose", self.handle_target_pose, 10),
-            node.create_subscription(Path, "/control/trajectory_controller/trajectory_path", self.handle_trajectory_path, 10),
-            node.create_subscription(Powerline, "/perception/pl_mapper/powerline", self.handle_live_powerline, 10),
-            node.create_subscription(PylonOverviewStatus, "/mission/pylon_overview_provider/overview_status", self.handle_pylon_overview_status, 10),
+            # Target (10 Hz) and live powerline (40 Hz during missions): the
+            # map only needs their newest values.
+            create_sampled_subscription(node, Target, "/control/maneuver_controller/target", self.handle_target, 10),
+            create_batched_subscription(node, PoseStamped, "/control/trajectory_controller/target_pose", self.handle_target_pose, 10),
+            create_batched_subscription(node, Path, "/control/trajectory_controller/trajectory_path", self.handle_trajectory_path, 10),
+            create_sampled_subscription(node, Powerline, "/perception/pl_mapper/powerline", self.handle_live_powerline, 10),
+            create_batched_subscription(node, PylonOverviewStatus, "/mission/pylon_overview_provider/overview_status", self.handle_pylon_overview_status, 10),
         ]
         if hasattr(node, "create_client"):
             self._stored_overview_request_type = GetPowerlineOverview
@@ -140,19 +152,45 @@ class RuntimeMapAggregator:
             )
             created.append(self._stored_overview_client)
             if hasattr(node, "create_timer"):
-                created.append(node.create_timer(1.0, self.refresh_stored_powerline_overview))
+                created.append(create_periodic(node, 1.0, self.refresh_stored_powerline_overview))
         if hasattr(node, "create_timer"):
-            created.append(node.create_timer(1.0, lambda: self.refresh_graph_state(node)))
+            created.append(create_periodic(node, 1.0, lambda: self.refresh_graph_state(node)))
         try:
-            from tf2_ros import Buffer, TransformListener
+            from rclpy.qos import DurabilityPolicy, QoSProfile
+            from tf2_msgs.msg import TFMessage
+            from tf2_ros import Buffer
 
             self._tf_buffer = Buffer()
-            self._tf_listener = TransformListener(self._tf_buffer, node)
+            # A TransformListener handled every /tf message (100 Hz) through
+            # the rclpy executor, a third of a Pi core. Map lines only need
+            # transforms as fresh as the sampling period, so the buffer is fed
+            # in batches (listener QoS: depth 100, static latched).
+            created.append(
+                create_batched_subscription(
+                    node, TFMessage, "/tf", self._handle_tf, QoSProfile(depth=100, durability=DurabilityPolicy.VOLATILE)
+                )
+            )
+            created.append(
+                create_batched_subscription(
+                    node,
+                    TFMessage,
+                    "/tf_static",
+                    self._handle_tf_static,
+                    QoSProfile(depth=100, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+                )
+            )
         except Exception:
             self._tf_buffer = None
-            self._tf_listener = None
         self.refresh_graph_state(node)
         return created
+
+    def _handle_tf(self, message: Any) -> None:
+        for transform in message.transforms:
+            self._tf_buffer.set_transform(transform, "default_authority")
+
+    def _handle_tf_static(self, message: Any) -> None:
+        for transform in message.transforms:
+            self._tf_buffer.set_transform_static(transform, "default_authority")
 
     def refresh_graph_state(self, node: Any) -> None:
         count_publishers = getattr(node, "count_publishers", None)
@@ -160,7 +198,7 @@ class RuntimeMapAggregator:
             return
         try:
             publisher_available = count_publishers("/perception/pl_mapper/powerline") > 0
-        except Exception:
+        except Exception:  # silent: a status read never fails; the fallback stands in
             return
         with self._lock:
             if self._live_powerline_publisher_available != publisher_available:
@@ -176,7 +214,7 @@ class RuntimeMapAggregator:
             if not client.wait_for_service(timeout_sec=0.0):
                 return
             future = client.call_async(request_type.Request())
-        except Exception:
+        except Exception:  # silent: a status read never fails; the fallback stands in
             return
         self._stored_overview_request_pending = True
 
@@ -185,7 +223,7 @@ class RuntimeMapAggregator:
                 response = done_future.result()
                 if bool(getattr(response, "success", False)):
                     self.handle_stored_powerline(getattr(response, "stored_powerline", None), now=_utc_now())
-            except Exception:
+            except Exception:  # silent: a status read never fails; the fallback stands in
                 pass
             finally:
                 self._stored_overview_request_pending = False
@@ -221,6 +259,10 @@ class RuntimeMapAggregator:
     def handle_live_powerline(self, message: Any, *, now: datetime | None = None) -> None:
         timestamp = now or _message_time(message) or _utc_now()
         self._live_powerline_publisher_available = True
+        if powerline_estimate_label(message) in HELD_POWERLINE_ESTIMATES:
+            # Lines the PL mapper holds (paused, frozen, stopped) are no
+            # current detection; frozen ones would move with the aircraft.
+            message = _NO_LIVE_LINES
         self._set_powerline(message, source="live_perception", timestamp=timestamp)
 
     def handle_stored_powerline(self, message: Any, *, now: datetime | None = None) -> None:
@@ -331,7 +373,7 @@ class RuntimeMapAggregator:
             from rclpy.time import Time
 
             transform = self._tf_buffer.lookup_transform(self.map_frame_id, frame_id, Time())
-        except Exception:
+        except Exception:  # silent: not installed in this environment; the fallback stands in
             return point, orientation
         return _apply_transform(point, orientation, transform)
 
@@ -772,7 +814,7 @@ def _quaternion_from_pose(pose: Any) -> Quaternion | None:
             y=float(getattr(orientation, "y", 0.0)),
             z=float(getattr(orientation, "z", 0.0)),
         )
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return None
 
 
@@ -817,7 +859,7 @@ def _quaternion_from_object(value: Any) -> Quaternion | None:
             y=float(getattr(value, "y", 0.0)),
             z=float(getattr(value, "z", 0.0)),
         )
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return None
 
 
@@ -862,7 +904,7 @@ def _point_from_object(point: Any) -> Point3D | None:
     if isinstance(point, dict):
         try:
             return Point3D(x=float(point["x"]), y=float(point["y"]), z=float(point.get("z", 0.0)))
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError):  # silent: not a valid value; the fallback stands in
             return None
     try:
         return Point3D(
@@ -870,7 +912,7 @@ def _point_from_object(point: Any) -> Point3D | None:
             y=float(getattr(point, "y")),
             z=float(getattr(point, "z", 0.0)),
         )
-    except (AttributeError, TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return None
 
 

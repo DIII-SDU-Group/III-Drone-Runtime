@@ -2,24 +2,46 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 import logging
-from typing import Deque
+import threading
+import time
+from typing import Any, Callable, Deque, Mapping
 import uuid
 
 from iii_drone_contracts import CommandResultMessage, EventSource, OperatorEvent
-
 
 LOGGER = logging.getLogger("iii_drone_runtime.events")
 LOGGER.setLevel(logging.INFO)
 
 
 class RuntimeEventLog:
-    def __init__(self, max_events: int = 200):
+    def __init__(
+        self,
+        max_events: int = 200,
+        *,
+        sink: Callable[[OperatorEvent], None] | None = None,
+    ):
         self._events: Deque[OperatorEvent] = deque(maxlen=max_events)
+        self._sink = sink
+        self._transitions: dict[str, tuple[bool, str | None, OperatorEvent]] = {}
+        self.persistence_error: str | None = None
+        self._mutex = threading.RLock()
+        # request_id -> monotonic time of the request, for the result's duration.
+        self._request_started: OrderedDict[str, float] = OrderedDict()
 
     def append(self, event: OperatorEvent) -> OperatorEvent:
-        self._events.append(event)
+        with self._mutex:
+            self._events.append(event)
+            if self._sink is not None:
+                try:
+                    self._sink(event)
+                    self.persistence_error = None
+                except Exception as exc:
+                    observed = str(exc)
+                    if observed != self.persistence_error:
+                        LOGGER.error("runtime event persistence failed: %s", exc)
+                    self.persistence_error = observed
         return event
 
     def record_command_request(
@@ -43,9 +65,22 @@ class RuntimeEventLog:
                 details={"client_label": client_label, "mutating": mutating},
             )
         )
+        self._note_request_start(request_id)
         if mutating:
-            LOGGER.info("mutating command requested", extra={"command_id": command_id, "request_id": request_id})
+            LOGGER.debug(
+                "command requested: %s (request %s, client %s)",
+                command_id,
+                request_id,
+                client_label or "-",
+            )
         return event
+
+    def _note_request_start(self, request_id: str) -> None:
+        with self._mutex:
+            self._request_started.setdefault(request_id, time.monotonic())
+            self._request_started.move_to_end(request_id)
+            while len(self._request_started) > 256:
+                self._request_started.popitem(last=False)
 
     def record_command_decision(
         self,
@@ -57,6 +92,7 @@ class RuntimeEventLog:
         source: EventSource = EventSource.RUNTIME,
         client_label: str | None = None,
         mutating: bool = True,
+        details: Mapping[str, Any] | None = None,
     ) -> OperatorEvent:
         severity = "info" if accepted else "warning"
         message = f"command {'accepted' if accepted else 'rejected'}: {command_id}"
@@ -71,18 +107,47 @@ class RuntimeEventLog:
                 message=message,
                 request_id=request_id,
                 command_id=command_id,
-                details={"client_label": client_label, "accepted": accepted, "reason": reason},
+                details={
+                    "client_label": client_label,
+                    "accepted": accepted,
+                    "reason": reason,
+                    **dict(details or {}),
+                },
             )
         )
+        self._note_request_start(request_id)
         if mutating:
             LOGGER.log(
                 logging.INFO if accepted else logging.WARNING,
+                "%s (request %s, client %s)",
                 message,
+                request_id,
+                client_label or "-",
                 extra={"command_id": command_id, "request_id": request_id},
             )
         return event
 
     def record_command_result(self, result: CommandResultMessage) -> OperatorEvent:
+        with self._mutex:
+            started = self._request_started.pop(result.request_id, None)
+        duration = "" if started is None else f", {time.monotonic() - started:.1f} s"
+        if result.status == "succeeded":
+            LOGGER.info(
+                "command %s %s (request %s%s)",
+                result.command_id,
+                result.status,
+                result.request_id,
+                duration,
+            )
+        elif result.status in {"failed", "rejected", "cancelled"}:
+            LOGGER.warning(
+                "command %s %s (request %s%s): %s",
+                result.command_id,
+                result.status,
+                result.request_id,
+                duration,
+                _result_summary(result),
+            )
         return self.append(
             OperatorEvent(
                 event_id=str(uuid.uuid4()),
@@ -119,19 +184,29 @@ class RuntimeEventLog:
             )
         )
 
-    def record_availability_change(self, *, label: str, available: bool, reason: str | None = None) -> OperatorEvent:
-        return self.append(
-            OperatorEvent(
-                event_id=str(uuid.uuid4()),
-                source=EventSource.RUNTIME,
-                category="availability",
-                severity="info" if available else "warning",
-                message=f"{label} {'available' if available else 'unavailable'}",
-                details={"label": label, "available": available, "reason": reason},
+    def record_availability_change(
+        self, *, label: str, available: bool, reason: str | None = None
+    ) -> OperatorEvent:
+        with self._mutex:
+            previous = self._transitions.get(label)
+            if previous is not None and previous[:2] == (available, reason):
+                return previous[2]
+            event = self.append(
+                OperatorEvent(
+                    event_id=str(uuid.uuid4()),
+                    source=EventSource.RUNTIME,
+                    category="availability",
+                    severity="info" if available else "warning",
+                    message=f"{label} {'available' if available else 'unavailable'}",
+                    details={"label": label, "available": available, "reason": reason},
+                )
             )
-        )
+            self._transitions[label] = (available, reason, event)
+            return event
 
-    def record_runtime_validation_failure(self, *, message: str, request_id: str | None = None) -> OperatorEvent:
+    def record_runtime_validation_failure(
+        self, *, message: str, request_id: str | None = None
+    ) -> OperatorEvent:
         return self.append(
             OperatorEvent(
                 event_id=str(uuid.uuid4()),
@@ -164,4 +239,13 @@ class RuntimeEventLog:
         return event
 
     def recent(self) -> list[OperatorEvent]:
-        return list(self._events)
+        with self._mutex:
+            return list(self._events)
+
+
+def _result_summary(result: CommandResultMessage) -> str:
+    """The reason of a failed, rejected or cancelled command, in one short line."""
+    if result.rejection is not None:
+        return result.rejection.message
+    text = repr(result.result) if result.result else "no result"
+    return text if len(text) <= 300 else text[:297] + "..."

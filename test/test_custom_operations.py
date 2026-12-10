@@ -1,4 +1,5 @@
 from iii_drone_runtime.api.custom_operations import (
+    POSITION_FRAMES,
     NonblockingCustomOperationClient,
     OperationReadinessContext,
     RosCustomOperationTransport,
@@ -271,7 +272,7 @@ def _ready_context(**overrides):
         "custom_operation_mode_registered": True,
         "custom_operation_mode_active": True,
         "active_operation_id": None,
-        "available_frames": {"map", "drone"},
+        "available_frames": set(POSITION_FRAMES),
         "available_target_ids": {7, 9},
         "available_cable_ids": {1, 2},
     }
@@ -279,10 +280,27 @@ def _ready_context(**overrides):
     return OperationReadinessContext(**values)
 
 
+def test_position_targets_are_given_in_the_world_or_the_drone_frame():
+    for frame in ("world", "drone"):
+        _, reasons = validate_operation_request(
+            "fly_to_position",
+            {"frame_id": frame, "x": 1, "y": 0, "z": 0, "yaw": 0},
+            context=_ready_context(),
+        )
+        assert reasons == [], frame
+    for frame in ("map", "powerline", "target"):
+        _, reasons = validate_operation_request(
+            "fly_to_position",
+            {"frame_id": frame, "x": 1, "y": 0, "z": 0, "yaw": 0},
+            context=_ready_context(),
+        )
+        assert f"frame is unavailable: {frame}" in reasons, frame
+
+
 def test_validate_only_checks_mode_active_operation_frames_targets_and_ranges():
     ok, reasons = validate_operation_request(
         "fly_to_position",
-        {"frame_id": "map", "x": "1", "y": 2, "z": 3, "yaw": 0},
+        {"frame_id": "world", "x": "1", "y": 2, "z": 3, "yaw": 0},
         context=_ready_context(),
     )
     assert reasons == []
@@ -362,7 +380,7 @@ def test_one_active_operation_at_a_time_and_rejection_reasons_surface():
     client = NonblockingCustomOperationClient(transport=transport, readiness_provider=_ready_context)
 
     active = client.start("hover", {"duration_s": 2.0}, request_id="req-1")
-    rejected = client.start("fly_to_position", {"frame_id": "map", "x": 0, "y": 0, "z": 0, "yaw": 0}, request_id="req-2")
+    rejected = client.start("fly_to_position", {"frame_id": "world", "x": 0, "y": 0, "z": 0, "yaw": 0}, request_id="req-2")
 
     assert active.status == "running"
     assert rejected.status == "rejected"
@@ -385,8 +403,8 @@ def test_cancel_active_has_nonblocking_cancel_semantics():
 
 def test_all_supported_operation_helpers_validate_with_expected_arguments():
     operation_arguments = {
-        "fly_to_position": {"frame_id": "map", "x": 0, "y": 0, "z": 1, "yaw": 0},
-        "cable_aware_fly_to_position": {"frame_id": "map", "x": 0, "y": 0, "z": 1, "yaw": 0},
+        "fly_to_position": {"frame_id": "world", "x": 0, "y": 0, "z": 1, "yaw": 0},
+        "cable_aware_fly_to_position": {"frame_id": "world", "x": 0, "y": 0, "z": 1, "yaw": 0},
         "fly_to_object": {"target_id": 7},
         "cable_landing": {"target_cable_id": 1},
         "cable_takeoff": {"target_cable_id": 1, "target_cable_distance": 0.5},

@@ -20,6 +20,9 @@ from iii_drone_contracts.envelopes import Freshness, SourceAvailability
 from iii_drone_runtime.api.app import RuntimeApiSettings, create_app
 from iii_drone_runtime.api.mission_status import MissionStatusCache
 from iii_drone_runtime.api.operation_status import CustomOperationStatusCache
+from iii_drone_runtime.api.payload import PayloadStatusCache
+
+from flight_data_fakes import flight_data_monitor
 
 
 class _FakeGoal:
@@ -39,8 +42,9 @@ class _FakeGripperService:
     def __init__(self):
         self.commands = []
 
-    def command(self, command):
+    def command(self, command, *, operator_override=False):
         self.commands.append(command)
+        self.overrides = [*getattr(self, "overrides", []), operator_override]
         return {"success": True, "command": command}
 
 
@@ -54,25 +58,11 @@ class _FakePLMapperService:
 
 
 class _FakeOverviewService:
-    def update(self, *, timeout_s):
-        return {"success": True, "timeout_s": timeout_s}
+    def update(self, *, timeout_s, flight_id=""):
+        return {"success": True, "timeout_s": timeout_s, "flight_id": flight_id}
 
-
-class _FakeRosbagAdapter:
-    def status(self):
-        return {"recording": False, "owner": "unknown"}
-
-    def start(self, request):
-        return {"success": True, **request}
-
-    def stop(self, request):
-        return {"success": True, **request}
-
-    def list_recordings(self):
-        return [{"recording_id": "bag-1"}]
-
-    def download(self, recording_id):
-        return {"recording_id": recording_id, "download_supported": True}
+    def clear(self):
+        return {"success": True}
 
 
 class _FakeConfigurationServer:
@@ -142,7 +132,18 @@ def _mission_cache(*, active=False):
     cache = MissionStatusCache()
     cache.handle_message(
         SimpleNamespace(
-            active_mission_specification="/missions/mission.yaml",
+            active_catalog_id="inspection-production",
+            catalog_hash="sha256:" + "a" * 64,
+            active_entry_hash="sha256:" + "b" * 64,
+            default_catalog_id="inspection-production",
+            configuration_profile="sim",
+            classification="production",
+            compatible_profiles=["real", "opti_track", "sim"],
+            temporary_override=False,
+            experimental=False,
+            experimental_warning="",
+            catalog_ready=True,
+            catalog_error="",
             mission_active=active,
             mission_state_label="active" if active else "ready",
             required_modes=["mission"],
@@ -178,6 +179,14 @@ def _operation_cache(*, active=False):
     return cache
 
 
+def _board_open():
+    # The board reports the gripper OPEN: Open passes the Runtime's own check
+    # (payload.gripper_open_precheck) and the subsystem rules decide.
+    cache = PayloadStatusCache()
+    cache.handle_gripper_status(SimpleNamespace(gripper_status=0))
+    return cache
+
+
 def _client(*, mission_active=False, operation_active=False, configuration=None, gripper=None, pl_mapper=None):
     nav_state = "mission" if mission_active else "custom_operation" if operation_active else "hold"
     vehicle_state = VehicleDomainState(
@@ -192,16 +201,15 @@ def _client(*, mission_active=False, operation_active=False, configuration=None,
             settings=RuntimeApiSettings(
                 runtime_id="test-runtime",
                 runtime_name="Test Runtime",
-                browser_password="secret",
-                cli_token="cli-secret",
             ),
             mission_status=_mission_cache(active=mission_active),
             operation_status=_operation_cache(active=operation_active),
             custom_operation_transport=_FakeOperationTransport(),
             gripper_service=gripper or _FakeGripperService(),
+            payload_status=_board_open(),
             pl_mapper_service=pl_mapper or _FakePLMapperService(),
             powerline_overview_service=_FakeOverviewService(),
-            rosbag_adapter=_FakeRosbagAdapter(),
+            flight_data_monitor=flight_data_monitor(),
             configuration_adapter=configuration or _FakeConfigurationServer(),
             px4_state_provider=SimpleNamespace(
                 state=lambda: vehicle_state,
@@ -212,7 +220,7 @@ def _client(*, mission_active=False, operation_active=False, configuration=None,
 
 
 def _headers(client):
-    token = client.post("/session/login", json={"password": "secret"}).json()["session_token"]
+    token = client.post("/session/login", json={}).json()["session_token"]
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -231,7 +239,8 @@ def test_handler_permission_metadata_is_visible_for_all_operator_classes():
     metadata = client.get("/commands/handlers", headers=headers).json()["actions"]
 
     assert metadata[CommandId.CUSTOM_OPERATION_VALIDATE.value]["permission"] == "read_only"
-    assert metadata[CommandId.ROSBAG_LIST.value]["permission"] == "read_only"
+    assert metadata[CommandId.FLIGHT_DATA_LIST.value]["permission"] == "read_only"
+    assert metadata[CommandId.FLIGHT_DATA_STATUS.value]["permission"] == "read_only"
     assert metadata[CommandId.CONFIGURATION_LIST_SNAPSHOTS.value]["permission"] == "read_only"
     assert metadata[CommandId.PAYLOAD_GRIPPER_OPEN.value]["permission"] == "mutating"
     assert metadata[CommandId.PERCEPTION_PL_MAPPER_START.value]["permission"] == "mutating"
@@ -253,7 +262,7 @@ def test_mission_mode_allows_declared_read_only_calls_and_rejects_mutations():
         CommandId.CUSTOM_OPERATION_VALIDATE.value,
         {"operation": "hover", "arguments": {"duration_s": 2.0}},
     )
-    rosbag_list = _start(client, headers, CommandId.ROSBAG_LIST.value)
+    flight_list = _start(client, headers, CommandId.FLIGHT_DATA_LIST.value)
     config_list = _start(client, headers, CommandId.CONFIGURATION_LIST_SNAPSHOTS.value)
     operation_start = _start(
         client,
@@ -273,7 +282,7 @@ def test_mission_mode_allows_declared_read_only_calls_and_rejects_mutations():
     assert validate["accepted"] is True
     assert validate["result"]["validation"]["ok"] is False
     assert "Mission mode" in "; ".join(validate["result"]["validation"]["rejection_reasons"])
-    assert rosbag_list["accepted"] is True
+    assert flight_list["accepted"] is True
     assert config_list["accepted"] is True
     assert operation_start["accepted"] is False
     assert "Mission mode" in operation_start["rejection"]["message"]

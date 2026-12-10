@@ -2,14 +2,20 @@ from datetime import datetime, timedelta, timezone
 import sys
 from types import SimpleNamespace
 import types
+import pytest
 
 from fastapi.testclient import TestClient
 
 from iii_drone_contracts import CommandId
 from iii_drone_runtime.api.app import RuntimeApiSettings, create_app
 from iii_drone_runtime.api.operation_status import CustomOperationStatusCache
+from iii_drone_runtime.api.mission_status import MissionStatusCache
 from iii_drone_runtime.api.px4_adapter import PersistentPx4CommandAdapter, Px4CommandTransportStatus
-from iii_drone_runtime.api.px4_state import FusedPx4StateProvider, RosPx4StateCache
+from iii_drone_runtime.api.px4_state import (
+    FusedPx4StateProvider,
+    HilSimBatteryChargeRelay,
+    RosPx4StateCache,
+)
 from test_px4_adapter import _FakeSystem
 
 
@@ -42,6 +48,7 @@ def _command_status(**overrides):
         "flight_mode": "HOLD",
         "nav_state": "hold",
         "in_air": True,
+        "arming_checks_passed": True,
         "reconnect_attempts": 1,
         "last_error": None,
     }
@@ -49,8 +56,11 @@ def _command_status(**overrides):
     return Px4CommandTransportStatus(**values)
 
 
-def _ros_cache(*, armed=True, in_air=True, nav_state=4, failsafe=False):
-    cache = RosPx4StateCache()
+def _ros_cache(*, armed=True, in_air=True, nav_state=4, failsafe=False, executor_in_charge=0,
+               stale_after_seconds=3.0):
+    # A test that starts the whole app passes a longer window: start-up on a
+    # loaded machine can outlast 3 s and age the status into staleness.
+    cache = RosPx4StateCache(stale_after_seconds=stale_after_seconds)
     cache.handle_vehicle_status_message(
         SimpleNamespace(
             ARMING_STATE_ARMED=2,
@@ -65,6 +75,7 @@ def _ros_cache(*, armed=True, in_air=True, nav_state=4, failsafe=False):
             arming_state=2 if armed else 1,
             nav_state=nav_state,
             failsafe=failsafe,
+            executor_in_charge=executor_in_charge,
             valid_nav_states_mask=(1 << 28) - 1,
             can_set_nav_states_mask=(1 << 28) - 1,
         )
@@ -104,6 +115,54 @@ def test_ros_px4_state_cache_subscribes_to_px4_vehicle_topics(monkeypatch):
     assert calls[1][2].__name__ == "handle_vehicle_land_detected_message"
     assert calls[0][3] == "sensor-data-qos"
     assert calls[1][3] == "sensor-data-qos"
+
+
+def test_hil_sim_battery_charge_relay_is_disabled_outside_hil():
+    relay = HilSimBatteryChargeRelay(enabled=False)
+
+    assert relay.subscribe(SimpleNamespace()) == []
+
+
+def test_hil_sim_battery_charge_relay_republishes_from_transport_topic(monkeypatch):
+    package = types.ModuleType("px4_msgs")
+    msg_module = types.ModuleType("px4_msgs.msg")
+    rclpy_module = types.ModuleType("rclpy")
+    qos_module = types.ModuleType("rclpy.qos")
+    message_type = type("SimBatteryCharge", (), {})
+    msg_module.SimBatteryCharge = message_type
+    qos_module.qos_profile_sensor_data = "sensor-data-qos"
+    monkeypatch.setitem(sys.modules, "px4_msgs", package)
+    monkeypatch.setitem(sys.modules, "px4_msgs.msg", msg_module)
+    monkeypatch.setitem(sys.modules, "rclpy", rclpy_module)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", qos_module)
+    published = []
+    calls = []
+
+    class _Publisher:
+        def publish(self, message):
+            published.append(message)
+
+    class _Node:
+        def create_publisher(self, msg_type, topic, qos):
+            calls.append(("publisher", msg_type, topic, qos))
+            return _Publisher()
+
+        def create_subscription(self, msg_type, topic, callback, qos):
+            calls.append(("subscription", msg_type, topic, qos))
+            self.callback = callback
+            return "subscription-handle"
+
+    node = _Node()
+    handles = HilSimBatteryChargeRelay(enabled=True).subscribe(node)
+    message = message_type()
+    node.callback(message)
+
+    assert len(handles) == 2
+    assert calls == [
+        ("publisher", message_type, "/fmu/in/sim_battery_charge", "sensor-data-qos"),
+        ("subscription", message_type, "/hil/sim_battery_charge", "sensor-data-qos"),
+    ]
+    assert published == [message]
 
 
 def test_fused_state_exposes_navigation_rc_estimator_and_battery_telemetry():
@@ -190,6 +249,7 @@ def test_fused_px4_state_prefers_ros_fields_and_exposes_source_diagnostics():
     assert state.failsafe is False
     assert state.latest["command_transport"]["connected"] is True
     assert state.latest["ros_uxrce"]["available"] is True
+    assert state.latest["ros_uxrce"]["executor_in_charge"] == 0
     assert state.latest["disagreements"] == []
 
 
@@ -236,6 +296,57 @@ def test_missing_or_stale_ros_source_blocks_when_mavsdk_state_is_incomplete():
     assert "stale" in stale.dangerous_command_rejection_reason()
 
 
+def test_stale_dds_topics_give_way_to_the_healthy_px4_link():
+    """After a flight the DDS agent is stopped: the PX4 link's current state is used."""
+    stale_cache = _ros_cache(armed=False, in_air=False)
+    old = datetime.now(timezone.utc) - timedelta(minutes=20)
+    stale_cache._last_vehicle_status_at = old
+    stale_cache._last_land_detected_at = old
+    provider = FusedPx4StateProvider(
+        command_adapter=_FakeCommandAdapter(_command_status(armed=False, in_air=False, nav_state="mission")),
+        ros_state=stale_cache,
+    )
+
+    state = provider.state()
+
+    for field in ("armed", "in_air"):
+        evidence = state.telemetry_fields[field]
+        assert evidence.source == "MAVSDK" and evidence.freshness == "fresh", field
+    assert state.armed is False and state.in_air is False
+    assert state.latest["disagreements"] == []
+
+
+def test_stale_dds_values_never_disagree_with_the_px4_link():
+    stale_cache = _ros_cache(armed=True, in_air=True)
+    stale_cache._last_vehicle_status_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+    stale_cache._last_land_detected_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+    provider = FusedPx4StateProvider(
+        command_adapter=_FakeCommandAdapter(_command_status(armed=False, in_air=False)),
+        ros_state=stale_cache,
+    )
+
+    state = provider.state()
+
+    assert state.armed is False and state.in_air is False
+    assert state.latest["disagreements"] == []
+    assert provider.dangerous_command_rejection_reason() is None
+
+
+def test_a_stale_px4_link_keeps_the_last_dds_values_marked_stale():
+    stale_cache = _ros_cache(armed=False, in_air=False)
+    old = datetime.now(timezone.utc) - timedelta(seconds=30)
+    stale_cache._last_vehicle_status_at = old
+    stale_cache._last_land_detected_at = old
+    provider = FusedPx4StateProvider(
+        command_adapter=_FakeCommandAdapter(_command_status(last_update_at=old)),
+        ros_state=stale_cache,
+    )
+
+    evidence = provider.state().telemetry_fields["in_air"]
+
+    assert evidence.source == "PX4 ROS/uXRCE" and evidence.freshness == "stale"
+
+
 def test_registered_external_nav_state_uses_mode_label_before_fusion():
     provider = FusedPx4StateProvider(
         command_adapter=_FakeCommandAdapter(_command_status(flight_mode="UNKNOWN", nav_state="unknown")),
@@ -270,7 +381,7 @@ def test_runtime_api_labels_registered_custom_operation_external_mode():
         system_factory=lambda endpoint: system,
         reconnect_backoff_seconds=0.01,
     )
-    ros_state = _ros_cache(nav_state=27)
+    ros_state = _ros_cache(nav_state=27, stale_after_seconds=60.0)
     operation_status = CustomOperationStatusCache()
     operation_status.handle_message(
         SimpleNamespace(
@@ -292,8 +403,6 @@ def test_runtime_api_labels_registered_custom_operation_external_mode():
         settings=RuntimeApiSettings(
             runtime_id="test-runtime",
             runtime_name="Test Runtime",
-            browser_password="secret",
-            cli_token="cli-secret",
         ),
         px4_adapter=adapter,
         px4_ros_state=ros_state,
@@ -301,12 +410,54 @@ def test_runtime_api_labels_registered_custom_operation_external_mode():
     )
 
     with TestClient(app) as client:
-        token = client.post("/session/login", json={"password": "secret"}).json()["session_token"]
+        token = client.post("/session/login", json={}).json()["session_token"]
         vehicle = client.get("/vehicle/status", headers={"Authorization": f"Bearer {token}"})
 
     assert vehicle.status_code == 200
     assert vehicle.json()["nav_state"] == "custom_operation"
     assert vehicle.json()["latest"]["ros_uxrce"]["nav_state"] == "custom_operation"
+
+
+@pytest.mark.parametrize("nav_state", [30, 31, 32, 33, 4, 34])
+def test_runtime_api_preserves_mission_through_all_registered_cycle_modes(nav_state):
+    keys = ["inspection_demo", "reach_cable", "cable_charging", "leave_cable"]
+    cache = MissionStatusCache()
+    cache.handle_message(SimpleNamespace(
+        mission_active=True,
+        mission_state_label="active",
+        owned_mode="inspection_demo",
+        control_owner="mission",
+        modes=[SimpleNamespace(
+            mode_key=key, display_name=key, mode_id=30 + index,
+            mode_id_valid=True, registered=True,
+            active=(nav_state == 30 + index),
+        ) for index, key in enumerate(keys)],
+        required_modes=keys,
+        registered_modes=keys,
+        required_modes_registered=True,
+    ))
+    client = TestClient(create_app(
+        settings=RuntimeApiSettings(
+            runtime_id="test-runtime", runtime_name="Test Runtime",
+        ),
+        px4_adapter=_FakeCommandAdapter(_command_status(
+            nav_state="unknown", flight_mode="UNKNOWN",
+        )),
+        px4_ros_state=_ros_cache(nav_state=nav_state, stale_after_seconds=60.0),
+        mission_status=cache,
+    ))
+    vehicle = client.get("/vehicle/status").json()
+    mission = client.get("/mission/status").json()
+    if nav_state in {30, 31, 32, 33}:
+        assert vehicle["nav_state"] == "mission"
+        assert mission["mission_state"] == "active"
+        assert mission["latest"]["mission_active"] is True
+    else:
+        assert vehicle["nav_state"] != "mission"
+        assert mission["mission_state"] == "idle"
+        assert mission["latest"]["mission_active"] is False
+    # Activation still targets the catalog entry, not whichever child is active.
+    assert cache.mission_mode_id() == 30
 
 
 def test_runtime_api_exposes_fused_vehicle_status_and_rejects_dangerous_px4_command_on_disagreement():
@@ -317,20 +468,18 @@ def test_runtime_api_exposes_fused_vehicle_status_and_rejects_dangerous_px4_comm
         reconnect_backoff_seconds=0.01,
         stale_after_seconds=30.0,
     )
-    ros_state = _ros_cache(armed=False, in_air=False, nav_state=4)
+    ros_state = _ros_cache(armed=False, in_air=False, nav_state=4, stale_after_seconds=60.0)
     app = create_app(
         settings=RuntimeApiSettings(
             runtime_id="test-runtime",
             runtime_name="Test Runtime",
-            browser_password="secret",
-            cli_token="cli-secret",
         ),
         px4_adapter=adapter,
         px4_ros_state=ros_state,
     )
 
     with TestClient(app) as client:
-        token = client.post("/session/login", json={"password": "secret"}).json()["session_token"]
+        token = client.post("/session/login", json={}).json()["session_token"]
         headers = {"Authorization": f"Bearer {token}"}
         vehicle = client.get("/vehicle/status", headers=headers)
         rejected = client.post(

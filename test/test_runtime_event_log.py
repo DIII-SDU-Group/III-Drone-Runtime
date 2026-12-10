@@ -8,16 +8,41 @@ from iii_drone_runtime.api.events import RuntimeEventLog
 def test_runtime_event_log_is_bounded_and_contract_typed():
     log = RuntimeEventLog(max_events=2)
 
-    log.record_availability_change(label="action-server", available=False, reason="missing")
+    log.record_availability_change(
+        label="action-server", available=False, reason="missing"
+    )
     log.record_runtime_validation_failure(message="bad request", request_id="req-1")
     log.record_command_result(
-        CommandResultMessage(request_id="req-2", command_id="px4.hold", status="succeeded")
+        CommandResultMessage(
+            request_id="req-2", command_id="px4.hold", status="succeeded"
+        )
     )
 
     events = log.recent()
     assert len(events) == 2
     assert events[0].category == "validation_failure"
     assert events[1].category == "command_result"
+
+
+def test_runtime_event_persistence_fault_is_reported_once_per_transition(monkeypatch):
+    def broken_sink(_event):
+        raise OSError("disk unavailable")
+
+    observed = []
+    import iii_drone_runtime.api.events as events_module
+
+    monkeypatch.setattr(
+        events_module.LOGGER,
+        "error",
+        lambda message, *args: observed.append(message % args),
+    )
+    log = RuntimeEventLog(sink=broken_sink)
+
+    log.record_availability_change(label="runtime", available=True)
+    log.record_runtime_validation_failure(message="still running")
+
+    assert log.persistence_error == "disk unavailable"
+    assert observed == ["runtime event persistence failed: disk unavailable"]
 
 
 def test_mutating_command_decisions_are_written_to_service_logs():
@@ -80,3 +105,33 @@ def test_event_source_labels_distinguish_runtime_and_local_sources():
 
     assert runtime_event.source == EventSource.RUNTIME
     assert cli_event.source == EventSource.CLI
+
+
+def test_command_results_are_logged_with_their_outcome_and_duration(caplog, monkeypatch):
+    # ROS's launch logger class (launch_testing plugin) does not propagate.
+    monkeypatch.setattr(logging.getLogger("iii_drone_runtime.events"), "propagate", True)
+    from iii_drone_contracts import CommandResultMessage
+    from iii_drone_contracts.envelopes import CommandRejection
+
+    caplog.set_level(logging.INFO, logger="iii_drone_runtime.events")
+    log = RuntimeEventLog()
+    log.record_command_decision(
+        command_id="px4.takeoff", request_id="req-9", accepted=True, reason=None, client_label="gui"
+    )
+    log.record_command_result(
+        CommandResultMessage(request_id="req-9", command_id="px4.takeoff", status="succeeded")
+    )
+    log.record_command_result(
+        CommandResultMessage(
+            request_id="req-10",
+            command_id="px4.land",
+            status="rejected",
+            rejection=CommandRejection(code="conflict", message="vehicle not armed"),
+        )
+    )
+    messages = [(r.levelname, r.getMessage()) for r in caplog.records]
+    assert messages[0] == ("INFO", "command accepted: px4.takeoff (request req-9, client gui)")
+    assert messages[1][0] == "INFO"
+    assert messages[1][1].startswith("command px4.takeoff succeeded (request req-9, ")
+    assert messages[1][1].endswith(" s)")
+    assert messages[2] == ("WARNING", "command px4.land rejected (request req-10): vehicle not armed")

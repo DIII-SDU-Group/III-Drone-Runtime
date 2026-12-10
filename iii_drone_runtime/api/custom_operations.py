@@ -11,7 +11,7 @@ import threading
 import uuid
 from typing import Any, Protocol
 
-from ..ros_services import runtime_reentrant_callback_group
+from ..ros_services import ONBOARD_SERVICE_RESPONSE_TIMEOUT_SECONDS, runtime_reentrant_callback_group
 
 
 def _utc_now() -> datetime:
@@ -28,6 +28,11 @@ SUPPORTED_OPERATIONS = {
     "hover_by_object",
     "hover_on_cable",
 }
+
+
+# Position targets are given in the world frame or relative to the aircraft
+# (the configured /tf/world_frame_id and /tf/drone_frame_id).
+POSITION_FRAMES = frozenset({"world", "drone"})
 
 
 @dataclass(frozen=True)
@@ -152,7 +157,7 @@ class RosCustomOperationTransport:
         namespace: str = "/mission/custom_operation",
         *,
         node_provider: Callable[[], Any | None] | None = None,
-        goal_response_timeout_s: float = 3.0,
+        goal_response_timeout_s: float = ONBOARD_SERVICE_RESPONSE_TIMEOUT_SECONDS,
     ):
         self.node_provider = node_provider or (lambda: node)
         self.namespace = namespace.rstrip("/")
@@ -202,7 +207,7 @@ class RosCustomOperationTransport:
                 payload = {"serialization_error": str(exc)}
             try:
                 feedback_callback(payload)
-            except Exception:
+            except Exception:  # silent: a status read never fails; the fallback stands in
                 return
 
         send_future = self._action_client.send_goal_async(goal, feedback_callback=on_feedback)
@@ -240,7 +245,7 @@ class RosCustomOperationTransport:
                 payload = {"success": False, "error": f"failed to receive {operation} result: {exc}"}
             try:
                 result_callback(payload)
-            except Exception:
+            except Exception:  # silent: a status read never fails; the fallback stands in
                 return
 
         result_future.add_done_callback(on_result_done)
@@ -278,7 +283,7 @@ def _cancel_late_accepted_goal(future: Any) -> None:
         goal_handle = future.result()
         if goal_handle and goal_handle.accepted:
             goal_handle.cancel_goal_async()
-    except Exception:
+    except Exception:  # silent: teardown or cleanup, best effort
         # The original caller already received a typed rejection. There is no
         # further recovery possible when even the late response is unreadable.
         return
@@ -625,7 +630,7 @@ def _optional_int(arguments: dict[str, Any], field_name: str) -> int | None:
         return None
     try:
         value = int(arguments[field_name])
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return None
     arguments[field_name] = value
     return value
@@ -641,7 +646,7 @@ def _target_id(arguments: dict[str, Any]) -> int | None:
             return None
         try:
             return int(target_id)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
             return None
     return None
 

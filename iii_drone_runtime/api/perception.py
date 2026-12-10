@@ -14,6 +14,8 @@ from iii_drone_contracts import (
     ErrorCode,
     EventSource,
     HandlerPermission,
+    OverviewCapture,
+    OverviewOrigin,
     PerceptionDomainState,
     PylonEndpoint,
     PylonOverviewStatus,
@@ -27,12 +29,18 @@ from iii_drone_contracts.envelopes import Freshness, SourceAvailability
 
 from .dispatch import DispatchRegistry
 from .events import RuntimeEventLog
-from ..ros_services import create_reentrant_client, wait_for_service_response
+from ..ros_sampling import create_batched_subscription, create_periodic, create_sampled_subscription
+from ..ros_services import (
+    ONBOARD_SERVICE_RESPONSE_TIMEOUT_SECONDS,
+    create_reentrant_client,
+    wait_for_service_response,
+)
 
 
 PL_MAPPER_COMMAND_SERVICE = "/perception/pl_mapper/pl_mapper_command"
 UPDATE_POWERLINE_OVERVIEW_SERVICE = "/mission/powerline_overview_provider/update_powerline_overview"
 GET_POWERLINE_OVERVIEW_SERVICE = "/mission/powerline_overview_provider/get_powerline_overview"
+CLEAR_POWERLINE_OVERVIEW_SERVICE = "/mission/powerline_overview_provider/clear_powerline_overview"
 CAPTURE_CURRENT_PYLON_SERVICE = "/mission/pylon_overview_provider/capture_current_pylon"
 CLEAR_PYLON_OVERVIEW_SERVICE = "/mission/pylon_overview_provider/clear_pylon_overview"
 
@@ -48,11 +56,21 @@ class OperationalPermission:
 
 
 class OperationalPermissionGate:
-    def __init__(self, *, mission_state_provider: Callable[[], Any], operation_state_provider: Callable[[], Any]):
+    def __init__(
+        self,
+        *,
+        mission_state_provider: Callable[[], Any],
+        operation_state_provider: Callable[[], Any],
+        profile_restriction: str | None = None,
+    ):
         self.mission_state_provider = mission_state_provider
         self.operation_state_provider = operation_state_provider
+        # Set when the runtime profile has no powerline perception at all.
+        self.profile_restriction = profile_restriction
 
     def mutating_permission(self, label: str) -> OperationalPermission:
+        if self.profile_restriction:
+            return OperationalPermission(allowed=False, reasons=[self.profile_restriction])
         reasons: list[str] = []
         mission = self.mission_state_provider()
         operation = self.operation_state_provider()
@@ -69,12 +87,15 @@ class PLMapperServiceAdapter(Protocol):
 
 
 class PowerlineOverviewServiceAdapter(Protocol):
-    def update(self, *, timeout_s: int) -> dict[str, Any]:
+    def update(self, *, timeout_s: int, flight_id: str = "") -> dict[str, Any]:
+        ...
+
+    def clear(self) -> dict[str, Any]:
         ...
 
 
 class PylonOverviewServiceAdapter(Protocol):
-    def capture_current(self, *, pylon_id: int, replace_existing: bool) -> dict[str, Any]:
+    def capture_current(self, *, pylon_id: int, replace_existing: bool, flight_id: str = "") -> dict[str, Any]:
         ...
 
     def clear(self) -> dict[str, Any]:
@@ -114,7 +135,7 @@ class RosPLMapperServiceAdapter:
         response = wait_for_service_response(
             self._client,
             request,
-            timeout_sec=2.0,
+            timeout_sec=ONBOARD_SERVICE_RESPONSE_TIMEOUT_SECONDS,
             label="PL mapper command response",
         )
         success = response.pl_mapper_ack == PLMapperCommand.Response.PL_MAPPER_ACK_SUCCESS
@@ -128,9 +149,12 @@ class RosPLMapperServiceAdapter:
 
 
 class UnavailablePowerlineOverviewServiceAdapter:
-    def update(self, *, timeout_s: int) -> dict[str, Any]:
-        del timeout_s
+    def update(self, *, timeout_s: int, flight_id: str = "") -> dict[str, Any]:
+        del timeout_s, flight_id
         raise RuntimeError(f"powerline overview service unavailable: {UPDATE_POWERLINE_OVERVIEW_SERVICE}")
+
+    def clear(self) -> dict[str, Any]:
+        raise RuntimeError(f"powerline overview service unavailable: {CLEAR_POWERLINE_OVERVIEW_SERVICE}")
 
 
 class RosPowerlineOverviewServiceAdapter:
@@ -138,20 +162,44 @@ class RosPowerlineOverviewServiceAdapter:
         self.node_provider = node_provider
         self._clients: dict[str, Any] = {}
 
-    def update(self, *, timeout_s: int) -> dict[str, Any]:
+    def update(self, *, timeout_s: int, flight_id: str = "") -> dict[str, Any]:
         from iii_drone_interfaces.srv import GetPowerlineOverview, UpdatePowerlineOverview
 
-        update = self._call(UpdatePowerlineOverview, UPDATE_POWERLINE_OVERVIEW_SERVICE, timeout_sec=max(2.0, timeout_s + 1.0), timeout_s=timeout_s)
+        update = self._call(
+            UpdatePowerlineOverview,
+            UPDATE_POWERLINE_OVERVIEW_SERVICE,
+            timeout_sec=max(ONBOARD_SERVICE_RESPONSE_TIMEOUT_SECONDS, timeout_s + 1.0),
+            timeout_s=timeout_s,
+            flight_id=flight_id or "",
+        )
         if not update.success:
-            return {"success": False, "message": "powerline overview provider rejected storage"}
-        stored = self._call(GetPowerlineOverview, GET_POWERLINE_OVERVIEW_SERVICE, timeout_sec=3.0)
+            # The provider's reason is what the operator acts on (for
+            # example "RTK not fixed: ...; wait for ...").
+            return {
+                "success": False,
+                "message": str(getattr(update, "message", "")) or "powerline overview provider rejected storage",
+            }
+        stored = self._call(GetPowerlineOverview, GET_POWERLINE_OVERVIEW_SERVICE, timeout_sec=ONBOARD_SERVICE_RESPONSE_TIMEOUT_SECONDS)
         return {
             "success": bool(stored.success),
+            "message": str(getattr(stored, "message", "")) or str(getattr(update, "message", "")),
             "overview_in_frame": bool(stored.overview_in_frame),
             "overview_gnss_only": bool(stored.overview_gnss_only),
             "overview_source": str(stored.overview_source),
+            "capture": _overview_capture(getattr(update, "capture", None)).model_dump(mode="json"),
+            "world_origin": _overview_origin(getattr(stored, "world_origin", None)).model_dump(mode="json"),
             "stored_powerline": _ros_message_to_dict(stored.stored_powerline),
         }
+
+    def clear(self) -> dict[str, Any]:
+        from iii_drone_interfaces.srv import ClearPowerlineOverview
+
+        response = self._call(
+            ClearPowerlineOverview,
+            CLEAR_POWERLINE_OVERVIEW_SERVICE,
+            timeout_sec=ONBOARD_SERVICE_RESPONSE_TIMEOUT_SECONDS,
+        )
+        return {"success": bool(response.success), "message": str(response.message)}
 
     def _call(self, service_type: Any, service_name: str, *, timeout_sec: float, **fields: Any) -> Any:
         node = self.node_provider()
@@ -175,8 +223,8 @@ class RosPowerlineOverviewServiceAdapter:
 
 
 class UnavailablePylonOverviewServiceAdapter:
-    def capture_current(self, *, pylon_id: int, replace_existing: bool) -> dict[str, Any]:
-        del pylon_id, replace_existing
+    def capture_current(self, *, pylon_id: int, replace_existing: bool, flight_id: str = "") -> dict[str, Any]:
+        del pylon_id, replace_existing, flight_id
         raise RuntimeError(f"pylon capture service unavailable: {CAPTURE_CURRENT_PYLON_SERVICE}")
 
     def clear(self) -> dict[str, Any]:
@@ -184,15 +232,16 @@ class UnavailablePylonOverviewServiceAdapter:
 
 
 class RosPylonOverviewServiceAdapter(RosPowerlineOverviewServiceAdapter):
-    def capture_current(self, *, pylon_id: int, replace_existing: bool) -> dict[str, Any]:
+    def capture_current(self, *, pylon_id: int, replace_existing: bool, flight_id: str = "") -> dict[str, Any]:
         from iii_drone_interfaces.srv import CaptureCurrentPylon
 
         response = self._call(
             CaptureCurrentPylon,
             CAPTURE_CURRENT_PYLON_SERVICE,
-            timeout_sec=3.0,
+            timeout_sec=ONBOARD_SERVICE_RESPONSE_TIMEOUT_SECONDS,
             id=pylon_id,
             replace_existing=replace_existing,
+            flight_id=flight_id or "",
         )
         return {
             "success": bool(response.success),
@@ -201,13 +250,14 @@ class RosPylonOverviewServiceAdapter(RosPowerlineOverviewServiceAdapter):
             "captured_pylon": _ros_message_to_dict(response.captured_pylon),
             "gnss_reference_valid": bool(response.gnss_reference_valid),
             "persistence_source": str(response.persistence_source),
+            "capture": _overview_capture(getattr(response, "capture", None)).model_dump(mode="json"),
             "stored_pylon_overview": _ros_message_to_dict(response.stored_pylon_overview),
         }
 
     def clear(self) -> dict[str, Any]:
         from iii_drone_interfaces.srv import ClearPylonOverview
 
-        response = self._call(ClearPylonOverview, CLEAR_PYLON_OVERVIEW_SERVICE, timeout_sec=3.0)
+        response = self._call(ClearPylonOverview, CLEAR_PYLON_OVERVIEW_SERVICE, timeout_sec=ONBOARD_SERVICE_RESPONSE_TIMEOUT_SECONDS)
         return {
             "success": bool(response.success),
             "message": str(response.message),
@@ -231,6 +281,10 @@ class PerceptionStatusCache:
         self._stored_overview_source = "none"
         self._stored_overview_valid = False
         self._stored_overview_gnss_only = False
+        self._stored_overview_profile = ""
+        self._stored_overview_world_origin = OverviewOrigin()
+        self._stored_overview_capture: OverviewCapture | None = None
+        self._stored_overview_degraded_reason: str | None = None
         self._stored_powerline_typed_received = False
         self._live_powerline_line_count: int | None = None
         self._last_perception_update_at: datetime | None = None
@@ -238,6 +292,9 @@ class PerceptionStatusCache:
         self._last_stored_overview_update_at: datetime | None = None
         self._last_pylon_update_at: datetime | None = None
         self._last_live_powerline_sample_at: datetime | None = None
+        # The PL mapper's estimate of the newest live lines (Powerline.estimate).
+        self._live_powerline_estimate: str = "unspecified"
+        self._last_live_measurement_at: datetime | None = None
         self._live_powerline_publisher_available = False
 
     def subscribe(self, node: Any) -> list[Any]:
@@ -248,20 +305,21 @@ class PerceptionStatusCache:
                 PylonOverviewStatus as PylonOverviewStatusMsg,
                 StringStamped,
             )
-        except Exception:
+        except Exception:  # silent: not installed in this environment; the fallback stands in
             return []
         subscriptions = [
-            node.create_subscription(StringStamped, "/perception/pl_mapper/state", self.handle_pl_mapper_state, 10),
-            node.create_subscription(StringStamped, "/perception/pl_dir_computer/status", self.handle_pl_direction_status, 10),
-            node.create_subscription(StringStamped, "/perception/hough_transformer/status", self.handle_hough_status, 10),
-            node.create_subscription(StringStamped, "/mission/powerline_overview_provider/stored_powerline_status", self.handle_stored_overview_status, 10),
-            node.create_subscription(StringStamped, "/mission/pylon_overview_provider/stored_pylon_status", self.handle_stored_pylon_status, 10),
-            node.create_subscription(PylonOverviewStatusMsg, "/mission/pylon_overview_provider/overview_status", self.handle_pylon_overview_status, 10),
-            node.create_subscription(Powerline, "/perception/pl_mapper/powerline", self.handle_live_powerline, 10),
-            node.create_subscription(PowerlineOverviewStatus, "/mission/powerline_overview_provider/overview_status", self.handle_powerline_overview_status, 10),
+            create_batched_subscription(node, StringStamped, "/perception/pl_mapper/state", self.handle_pl_mapper_state, 10),
+            create_batched_subscription(node, StringStamped, "/perception/pl_dir_computer/status", self.handle_pl_direction_status, 10),
+            create_batched_subscription(node, StringStamped, "/perception/hough_transformer/status", self.handle_hough_status, 10),
+            create_batched_subscription(node, StringStamped, "/mission/powerline_overview_provider/stored_powerline_status", self.handle_stored_overview_status, 10),
+            create_batched_subscription(node, StringStamped, "/mission/pylon_overview_provider/stored_pylon_status", self.handle_stored_pylon_status, 10),
+            create_batched_subscription(node, PylonOverviewStatusMsg, "/mission/pylon_overview_provider/overview_status", self.handle_pylon_overview_status, 10),
+            # 40 Hz during missions; the cache only needs the newest estimate.
+            create_sampled_subscription(node, Powerline, "/perception/pl_mapper/powerline", self.handle_live_powerline, 10),
+            create_batched_subscription(node, PowerlineOverviewStatus, "/mission/powerline_overview_provider/overview_status", self.handle_powerline_overview_status, 10),
         ]
         if hasattr(node, "create_timer"):
-            subscriptions.append(node.create_timer(1.0, lambda: self.refresh_graph_state(node)))
+            subscriptions.append(create_periodic(node, 1.0, lambda: self.refresh_graph_state(node)))
         self.refresh_graph_state(node)
         return subscriptions
 
@@ -305,6 +363,9 @@ class PerceptionStatusCache:
             source_timestamp=_ros_stamp_to_datetime(getattr(message, "stamp", None)),
             freshness=Freshness.FRESH,
             degraded_reason=str(getattr(message, "degraded_reason", "")) or None,
+            profile=str(getattr(message, "profile", "")),
+            world_origin=_overview_origin(getattr(overview, "world_origin", None)),
+            captures=[_overview_capture(capture) for capture in getattr(message, "captures", [])],
         )
         self._pylon_typed_received = True
         self._last_pylon_update_at = received_at
@@ -317,11 +378,14 @@ class PerceptionStatusCache:
         elif (current - self._last_stored_overview_update_at).total_seconds() > self.overview_stale_after:
             reasons.append("stored powerline overview status is stale")
         elif self._stored_powerline_typed_received and not self._stored_overview_valid:
-            reasons.append(
-                "stored powerline GNSS data is unavailable in the active world frame"
-                if self._stored_overview_gnss_only
-                else "no valid powerline overview is stored"
-            )
+            if self._stored_overview_degraded_reason:
+                reasons.append(self._stored_overview_degraded_reason)
+            else:
+                reasons.append(
+                    "stored powerline GNSS data is unavailable in the active world frame"
+                    if self._stored_overview_gnss_only
+                    else "no valid powerline overview is stored"
+                )
         elif not self._stored_powerline_typed_received and not (self._stored_overview_status or "").lower().startswith("powerline stored"):
             reasons.append(self._stored_overview_status or "no valid powerline overview is stored")
 
@@ -337,6 +401,8 @@ class PerceptionStatusCache:
 
     def handle_live_powerline(self, message: Any) -> None:
         now = _utc_now()
+        self._live_powerline_estimate = powerline_estimate_label(message)
+        self._last_live_measurement_at = _ros_stamp_to_datetime(getattr(message, "last_measurement_stamp", None))
         self._live_powerline_line_count = len(list(getattr(message, "lines", [])))
         self._last_live_powerline_sample_at = now
         self._last_powerline_update_at = now
@@ -349,6 +415,11 @@ class PerceptionStatusCache:
         self._stored_overview_gnss_only = bool(getattr(message, "overview_gnss_only", False))
         self._stored_overview_source = str(getattr(message, "overview_source", "none"))
         self._stored_geometry = _powerline_geometry(getattr(message, "overview", None))
+        self._stored_overview_profile = str(getattr(message, "profile", ""))
+        self._stored_overview_world_origin = _overview_origin(getattr(message, "world_origin", None))
+        capture = _overview_capture(getattr(message, "capture", None))
+        self._stored_overview_capture = capture if capture.captured_at is not None else None
+        self._stored_overview_degraded_reason = str(getattr(message, "degraded_reason", "")) or None
         self._last_stored_overview_update_at = _utc_now()
         self._last_powerline_update_at = self._last_stored_overview_update_at
 
@@ -358,7 +429,7 @@ class PerceptionStatusCache:
             return
         try:
             self._live_powerline_publisher_available = count_publishers("/perception/pl_mapper/powerline") > 0
-        except Exception:
+        except Exception:  # silent: a status read never fails; the fallback stands in
             return
         if self._live_powerline_publisher_available and self._live_powerline_line_count is not None:
             self._last_powerline_update_at = _utc_now()
@@ -376,6 +447,8 @@ class PerceptionStatusCache:
             reasons.append(
                 f"at least {self.minimum_capture_line_count} live powerline lines are required"
             )
+        if self._live_powerline_estimate in HELD_POWERLINE_ESTIMATES:
+            reasons.append(f"live powerline lines are {self._live_powerline_estimate}, not measured")
         mapper_state = (self._pl_mapper_state or "").strip().lower()
         if not any(label in mapper_state for label in ("running", "active", "started")):
             reasons.append("PL mapper is not actively producing an overview")
@@ -425,6 +498,9 @@ class PerceptionStatusCache:
                 }
             )
         live_status = "available" if self._live_powerline_line_count else ("running" if self._live_powerline_publisher_available else "unknown")
+        if self._live_powerline_line_count and self._live_powerline_estimate in HELD_POWERLINE_ESTIMATES:
+            # Lines the mapper holds (paused, frozen) are not a current detection.
+            live_status = f"held ({self._live_powerline_estimate})"
         latest = {
             "stored_overview_status": self._stored_overview_status or "Unknown",
             "stored_pylon_status": self._stored_pylon_status or "Unknown",
@@ -432,6 +508,10 @@ class PerceptionStatusCache:
             "mission_overview_rejections": self.mission_overview_rejections(),
             "live_powerline_line_count": self._live_powerline_line_count,
             "live_perception_status": live_status,
+            "live_powerline_estimate": self._live_powerline_estimate,
+            "last_live_measurement_at": self._last_live_measurement_at.isoformat()
+            if self._last_live_measurement_at
+            else None,
             "live_powerline_publisher_available": self._live_powerline_publisher_available,
             "last_live_powerline_sample_at": self._last_live_powerline_sample_at.isoformat()
             if self._last_live_powerline_sample_at
@@ -455,6 +535,10 @@ class PerceptionStatusCache:
             stored_overview_source=self._stored_overview_source,
             stored_overview_valid=self._stored_overview_valid,
             stored_overview_gnss_only=self._stored_overview_gnss_only,
+            stored_overview_profile=self._stored_overview_profile,
+            stored_overview_world_origin=self._stored_overview_world_origin,
+            stored_overview_capture=self._stored_overview_capture,
+            stored_overview_degraded_reason=self._stored_overview_degraded_reason,
         )
 
 
@@ -483,7 +567,7 @@ class PerceptionCommandHandlers:
         overview_service: PowerlineOverviewServiceAdapter,
         pylon_service: PylonOverviewServiceAdapter,
         event_log: RuntimeEventLog,
-        recording_precondition: Callable[[], dict[str, Any]] | None = None,
+        flight_id_provider: Callable[[], str | None] | None = None,
     ):
         self.status_cache = status_cache
         self.permission_gate = permission_gate
@@ -491,7 +575,8 @@ class PerceptionCommandHandlers:
         self.overview_service = overview_service
         self.pylon_service = pylon_service
         self.event_log = event_log
-        self.recording_precondition = recording_precondition
+        # The system daemon's open flight, recorded with each capture.
+        self.flight_id_provider = flight_id_provider
 
     def register(self, registry: DispatchRegistry) -> None:
         for command_id in PL_MAPPER_COMMANDS:
@@ -510,6 +595,7 @@ class PerceptionCommandHandlers:
             summary="Update stored powerline overview",
         )
         for command_id, summary in (
+            (CommandId.POWERLINE_OVERVIEW_CLEAR.value, "Clear stored powerline overview"),
             (CommandId.PYLON_CAPTURE_CURRENT.value, "Capture current aircraft position as pylon endpoint"),
             (CommandId.PYLON_OVERVIEW_CLEAR.value, "Clear stored pylon overview"),
         ):
@@ -526,31 +612,41 @@ class PerceptionCommandHandlers:
         if not permission.allowed:
             return self._reject(request, "; ".join(permission.reasons), ErrorCode.FORBIDDEN)
         try:
-            if request.command_id in {CommandId.POWERLINE_OVERVIEW_UPDATE.value, CommandId.PYLON_CAPTURE_CURRENT.value} and self.recording_precondition is not None:
-                self.recording_precondition()
+            if request.command_id == CommandId.POWERLINE_OVERVIEW_UPDATE.value:
+                readiness_rejections = self.status_cache.powerline_capture_rejections()
+                if readiness_rejections:
+                    return self._reject(request, "; ".join(readiness_rejections), ErrorCode.DEGRADED_STATE)
             if request.command_id in PL_MAPPER_COMMANDS:
                 result = self.pl_mapper_service.command(
                     PL_MAPPER_COMMANDS[request.command_id],
                     reset=bool(request.parameters.get("reset", False)),
                 )
             elif request.command_id == CommandId.POWERLINE_OVERVIEW_UPDATE.value:
-                readiness_rejections = self.status_cache.powerline_capture_rejections()
-                if readiness_rejections:
-                    return self._reject(request, "; ".join(readiness_rejections), ErrorCode.DEGRADED_STATE)
-                result = self.overview_service.update(timeout_s=int(request.parameters.get("timeout_s", 5)))
+                result = self.overview_service.update(
+                    timeout_s=int(request.parameters.get("timeout_s", 5)),
+                    flight_id=self._flight_id(),
+                )
                 if result.get("success"):
-                    freeze = self.pl_mapper_service.command("freeze")
-                    result["mapper_freeze"] = freeze
-                    if not freeze.get("success", False):
+                    # The overview is stored; the live lines are not needed
+                    # any more. Freezing held them fixed relative to the drone
+                    # (meaningful only on the cable) and kept them published
+                    # as if current while the aircraft flew on (2026-12-08,
+                    # 23 minutes). A mission or the operator starts it again.
+                    stop = self.pl_mapper_service.command("stop")
+                    result["mapper_stop"] = stop
+                    if not stop.get("success", False):
                         result["success"] = False
-                        result["message"] = "overview persisted but mapper freeze failed"
+                        result["message"] = "overview persisted but the PL mapper did not stop"
             elif request.command_id == CommandId.PYLON_CAPTURE_CURRENT.value:
                 result = self.pylon_service.capture_current(
                     pylon_id=int(request.parameters.get("pylon_id", 0)),
                     replace_existing=bool(request.parameters.get("replace_existing", False)),
+                    flight_id=self._flight_id(),
                 )
             elif request.command_id == CommandId.PYLON_OVERVIEW_CLEAR.value:
                 result = self.pylon_service.clear()
+            elif request.command_id == CommandId.POWERLINE_OVERVIEW_CLEAR.value:
+                result = self.overview_service.clear()
             else:
                 return self._reject(request, "unsupported perception command", ErrorCode.HANDLER_UNAVAILABLE)
         except Exception as exc:
@@ -581,6 +677,14 @@ class PerceptionCommandHandlers:
                 "powerline": self.status_cache.powerline_state(permission=permission).model_dump(mode="json"),
             },
         )
+
+    def _flight_id(self) -> str:
+        if self.flight_id_provider is None:
+            return ""
+        try:
+            return str(self.flight_id_provider() or "")
+        except Exception:  # silent: a status read never fails; the fallback stands in
+            return ""
 
     def _reject(self, request: CommandRequest, reason: str, code: ErrorCode) -> ActionStartResponse:
         self.event_log.record_command_decision(
@@ -617,7 +721,7 @@ def register_perception_command_handlers(
     overview_service: PowerlineOverviewServiceAdapter,
     pylon_service: PylonOverviewServiceAdapter,
     event_log: RuntimeEventLog,
-    recording_precondition: Callable[[], dict[str, Any]] | None = None,
+    flight_id_provider: Callable[[], str | None] | None = None,
 ) -> PerceptionCommandHandlers:
     handlers = PerceptionCommandHandlers(
         status_cache=status_cache,
@@ -626,7 +730,7 @@ def register_perception_command_handlers(
         overview_service=overview_service,
         pylon_service=pylon_service,
         event_log=event_log,
-        recording_precondition=recording_precondition,
+        flight_id_provider=flight_id_provider,
     )
     handlers.register(registry)
     return handlers
@@ -652,11 +756,65 @@ def _ros_message_to_dict(message: Any) -> dict[str, Any]:
         from rosidl_runtime_py.convert import message_to_ordereddict
 
         return dict(message_to_ordereddict(message))
-    except Exception:
+    except Exception:  # silent: not installed in this environment; the fallback stands in
         return {
             name: getattr(message, name)
             for name in getattr(message, "get_fields_and_field_types", lambda: {})()
         }
+
+
+_FIX_TYPE_LABELS = {
+    0: "no fix",
+    1: "no fix",
+    2: "2D fix",
+    3: "3D fix",
+    4: "DGPS",
+    5: "RTK float",
+    6: "RTK fixed",
+    8: "extrapolated",
+}
+
+
+def _finite_or_none(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
+        return None
+    return number if number == number and abs(number) != float("inf") else None
+
+
+def _overview_origin(message: Any) -> OverviewOrigin:
+    if message is None or not bool(getattr(message, "valid", False)):
+        return OverviewOrigin()
+    return OverviewOrigin(
+        valid=True,
+        ref_timestamp_us=int(getattr(message, "ref_timestamp", 0)),
+        ref_lat_deg=_finite_or_none(getattr(message, "ref_lat", None)),
+        ref_lon_deg=_finite_or_none(getattr(message, "ref_lon", None)),
+        ref_alt_m=_finite_or_none(getattr(message, "ref_alt", None)),
+    )
+
+
+def _overview_capture(message: Any) -> OverviewCapture:
+    if message is None:
+        return OverviewCapture()
+    fix_type = int(getattr(message, "gnss_fix_type", 0))
+    return OverviewCapture(
+        format_version=int(getattr(message, "format_version", 0)),
+        profile=str(getattr(message, "profile", "")),
+        captured_at=_ros_stamp_to_datetime(getattr(message, "captured_at", None)),
+        flight_id=str(getattr(message, "flight_id", "")),
+        source=str(getattr(message, "source", "")),
+        capture_origin=_overview_origin(getattr(message, "capture_origin", None)),
+        gnss_fix_type=fix_type,
+        gnss_fix=_FIX_TYPE_LABELS.get(fix_type, "unknown"),
+        gnss_eph_m=_finite_or_none(getattr(message, "gnss_eph", None)),
+        gnss_epv_m=_finite_or_none(getattr(message, "gnss_epv", None)),
+        position_eph_m=_finite_or_none(getattr(message, "position_eph", None)),
+        position_epv_m=_finite_or_none(getattr(message, "position_epv", None)),
+        dead_reckoning=bool(getattr(message, "dead_reckoning", False)),
+        item_count=int(getattr(message, "item_count", 0)),
+    )
 
 
 def _point3(value: Any) -> Point3:
@@ -665,6 +823,21 @@ def _point3(value: Any) -> Point3:
         y=float(getattr(value, "y", 0.0)),
         z=float(getattr(value, "z", 0.0)),
     )
+
+
+# Powerline.estimate (iii_drone_interfaces): what the PL mapper's lines are.
+POWERLINE_ESTIMATE_LABELS = {0: "unspecified", 1: "measured", 2: "predicted", 3: "frozen", 4: "none"}
+# Lines the mapper did not measure: no current detection.
+HELD_POWERLINE_ESTIMATES = frozenset({"predicted", "frozen", "none"})
+
+
+def powerline_estimate_label(message: Any) -> str:
+    """The estimate of a Powerline message; "unspecified" for publishers and recordings without the field."""
+    value = getattr(message, "estimate", 0)
+    try:
+        return POWERLINE_ESTIMATE_LABELS.get(int(value), f"unknown ({int(value)})")
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
+        return "unspecified"
 
 
 def _powerline_geometry(message: Any) -> PowerlineGeometry:
