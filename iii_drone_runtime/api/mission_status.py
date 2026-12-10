@@ -16,6 +16,31 @@ MISSION_STATUS_TOPIC = "/mission/status"
 
 INSPECTION_START_MODE = "inspection_demo"
 
+# How long a selection the executor confirmed in its reply is read as the
+# active one while /mission/status still carries the earlier mission.
+SELECTION_CONFIRM_WITHIN = timedelta(seconds=3)
+_SELECTION_FIELDS = (
+    "active_catalog_id",
+    "catalog_hash",
+    "active_entry_hash",
+    "active_specification_asset_id",
+    "active_behavior_tree_asset_ids",
+)
+
+
+class _SelectionOverlay:
+    """The latest status message with the selection identity of a confirmed select."""
+
+    def __init__(self, message, selection: dict):
+        self._message = message
+        self._selection = selection
+
+    def __getattr__(self, name):
+        if name in self._selection:
+            return self._selection[name]
+        return getattr(self._message, name)
+
+
 class MissionStatusCache:
     def __init__(
         self,
@@ -36,6 +61,10 @@ class MissionStatusCache:
         self._unavailable_reason = "mission status topic has not been received"
         self._system_running = False
         self._intent_effect_seen: set[str] = set()
+        # A select the executor confirmed in its reply, until a status message
+        # carries it (or SELECTION_CONFIRM_WITHIN passes).
+        self._selection: dict | None = None
+        self._selection_at: datetime | None = None
 
     def set_system_running(self, running: bool) -> None:
         self._system_running = running
@@ -64,7 +93,44 @@ class MissionStatusCache:
         qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
         return create_batched_subscription(node, MissionModeStatus, self.topic, self.handle_message, qos)
 
+    def note_selection(self, result: dict) -> None:
+        """A mission select the executor confirmed: the next reads show it at once.
+
+        The select reply and the executor's /mission/status message reach the
+        API separately; right after a successful select the cached status
+        could still name the earlier mission (W7 final 5.5). Until a status
+        message carries this selection, or SELECTION_CONFIRM_WITHIN passes and
+        the messages stand, reads show the selected mission's identity.
+        """
+        self._selection = {
+            "active_catalog_id": str(result["active_catalog_id"]),
+            "catalog_hash": str(result.get("active_catalog_hash", "")),
+            "active_entry_hash": str(result.get("active_entry_hash", "")),
+            "active_specification_asset_id": str(result.get("active_specification_asset_id", "")),
+            "active_behavior_tree_asset_ids": list(result.get("active_behavior_tree_asset_ids", [])),
+        }
+        self._selection_at = self._clock()
+
+    def _confirmed_selection(self) -> dict | None:
+        if self._selection is None:
+            return None
+        if self._selection_at is None or self._clock() - self._selection_at > SELECTION_CONFIRM_WITHIN:
+            self._selection = None
+            return None
+        return self._selection
+
+    def _message_with_selection(self, message):
+        selection = self._confirmed_selection()
+        return message if selection is None or message is None else _SelectionOverlay(message, selection)
+
     def handle_message(self, message) -> None:
+        selection = self._selection
+        if selection is not None and all(
+            (list(getattr(message, field, [])) if field == "active_behavior_tree_asset_ids"
+             else str(getattr(message, field, ""))) == selection[field]
+            for field in _SELECTION_FIELDS
+        ):
+            self._selection = None  # the status confirms it
         self._latest_message = message
         self._last_received_at = self._clock()
         self._unavailable_reason = None
@@ -118,7 +184,7 @@ class MissionStatusCache:
         return frozenset(ids)
 
     def state(self) -> MissionDomainState:
-        message = self._latest_message
+        message = self._message_with_selection(self._latest_message)
         if message is None:
             return MissionDomainState(
                 source_label="mission_status",

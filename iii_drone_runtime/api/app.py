@@ -1684,6 +1684,7 @@ def create_app(
             ),
             event_log=event_log,
             capability_reasons=getattr(runtime_supervision_health, "capability_reasons_in", None),
+            on_selected=getattr(runtime_mission_status, "note_selection", None),
         )
         register_opti_track_calibration_command_handlers(
             dispatcher,

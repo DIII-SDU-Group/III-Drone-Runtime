@@ -248,11 +248,15 @@ class MissionCatalogCommandHandlers:
         selection_gate: MissionCatalogSelectionGate,
         event_log: RuntimeEventLog,
         capability_reasons: Callable[[str], list[str]] | None = None,
+        on_selected: Callable[[dict[str, Any]], None] | None = None,
     ):
         self.service = service
         self.status_provider = status_provider
         self.selection_gate = selection_gate
         self.event_log = event_log
+        # The mission status cache's note_selection: reads after a successful
+        # select show it before the executor's status message arrives.
+        self.on_selected = on_selected
         # Why the entities of a capability a refusal names are down
         # (SupervisionHealthCache.capability_reasons_in).
         self.capability_reasons = capability_reasons
@@ -352,6 +356,8 @@ class MissionCatalogCommandHandlers:
             except RuntimeError as exc:
                 raise RuntimeError(self._with_supervision_reasons(str(exc))) from exc
             _validate_selection_evidence(result)
+            if self.on_selected is not None:
+                self.on_selected(result)
             if result.get("warning"):
                 result["message"] = f"{result['message']} WARNING: {result['warning']}"
             return result
@@ -428,6 +434,7 @@ def register_mission_catalog_command_handlers(
     selection_gate: MissionCatalogSelectionGate,
     event_log: RuntimeEventLog,
     capability_reasons: Callable[[str], list[str]] | None = None,
+    on_selected: Callable[[dict[str, Any]], None] | None = None,
 ) -> MissionCatalogCommandHandlers:
     handlers = MissionCatalogCommandHandlers(
         service=service,
@@ -435,6 +442,7 @@ def register_mission_catalog_command_handlers(
         selection_gate=selection_gate,
         event_log=event_log,
         capability_reasons=capability_reasons,
+        on_selected=on_selected,
     )
     handlers.register(registry)
     return handlers

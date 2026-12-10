@@ -351,3 +351,67 @@ def test_a_selection_refused_for_a_capability_names_supervisions_reason():
     # Only the capability the refusal names: the gripper (payload) is not in it.
     assert "charger_gripper" not in response.message
     assert response.message in events.recent()[-1].message
+
+
+def test_reads_right_after_a_select_show_it_before_the_status_message_arrives():
+    # W7 final 5.5: the select reply and the executor\x27s /mission/status message
+    # reach the API separately; a read right after a successful select still
+    # named the earlier mission. The status feed here is delayed on purpose.
+    from datetime import datetime, timedelta, timezone
+
+    from iii_drone_runtime.api.mission_status import MissionStatusCache
+
+    now = [datetime(2026, 12, 10, 21, 12, 51, tzinfo=timezone.utc)]
+    cache = MissionStatusCache(clock=lambda: now[0])
+    cache.set_system_running(True)
+
+    def status(catalog_id, entry):
+        return SimpleNamespace(
+            active_catalog_id=catalog_id, catalog_hash="sha256:" + "c" * 64,
+            active_entry_hash="sha256:" + entry * 64, active_specification_asset_id="sha256:" + "e" * 64,
+            active_behavior_tree_asset_ids=["sha256:" + "f" * 64], mission_active=False,
+            mission_state_label="idle", modes=[], required_modes_registered=True)
+
+    cache.handle_message(status("powerline-approach-experimental", "1"))
+    handlers, service, _ = _handlers(profile="sim")
+    handlers.on_selected = cache.note_selection
+    assert handlers.handle(
+        _request(CommandId.MISSION_CATALOG_SELECT.value, {"catalog_id": "field-hover"})
+    ).accepted is True
+
+    # No status message yet: the read shows the selection the executor confirmed.
+    state = cache.state()
+    assert state.active_spec_id == "field-hover"
+    assert state.specification.entry_hash == "sha256:" + "d" * 64
+    assert state.latest["active_catalog_id"] == "field-hover"
+
+    # A late message from before the select does not take it back.
+    now[0] += timedelta(milliseconds=400)
+    cache.handle_message(status("powerline-approach-experimental", "1"))
+    assert cache.state().active_spec_id == "field-hover"
+
+    # The executor\x27s message confirms it; from then on the messages stand.
+    now[0] += timedelta(milliseconds=400)
+    cache.handle_message(status("field-hover", "d"))
+    assert cache.state().active_spec_id == "field-hover"
+    now[0] += timedelta(milliseconds=100)
+    cache.handle_message(status("inspection-production", "9"))
+    assert cache.state().active_spec_id == "inspection-production"
+
+
+def test_an_unconfirmed_selection_yields_to_the_status_after_a_while():
+    from datetime import datetime, timedelta, timezone
+
+    from iii_drone_runtime.api.mission_status import SELECTION_CONFIRM_WITHIN, MissionStatusCache
+
+    now = [datetime(2026, 12, 10, tzinfo=timezone.utc)]
+    cache = MissionStatusCache(clock=lambda: now[0])
+    message = SimpleNamespace(active_catalog_id="field-hover", catalog_hash="", active_entry_hash="",
+                              active_specification_asset_id="", active_behavior_tree_asset_ids=[],
+                              modes=[], mission_state_label="idle")
+    cache.handle_message(message)
+    cache.note_selection({"active_catalog_id": "reach-charge-leave-experimental"})
+    assert cache.state().active_spec_id == "reach-charge-leave-experimental"
+    now[0] += SELECTION_CONFIRM_WITHIN + timedelta(milliseconds=1)
+    cache.handle_message(message)
+    assert cache.state().active_spec_id == "field-hover"
