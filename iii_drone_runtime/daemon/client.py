@@ -47,6 +47,14 @@ class DaemonCommandRefused(RuntimeError):
 # daemon dequeues it, a title, who asked, and ``hold_open`` for an operation
 # whose client adds its own steps afterwards.
 PROGRESS_FIELDS = ("operation_id", "title", "source", "hold_open")
+# Lifecycle commands: answered when the operation ends, however long it takes
+# while it makes progress. ``request_timeout_sec`` bounds a stall (no progress
+# event of the daemon for that long), not the operation (a 254 s boot was
+# reported failed at 240 s although it succeeded).
+LIFECYCLE_COMMANDS = (
+    "boot", "start", "stop", "restart", "shutdown", "service_start", "service_stop", "service_restart",
+)
+PROGRESS_PROBE_TIMEOUT_S = 10.0
 
 
 def _progress_fields(progress: dict) -> dict:
@@ -109,26 +117,47 @@ class DaemonClient:
         )
         return result.returncode == 0
 
+    def _progress_seq(self) -> int | None:
+        """The daemon's progress event number (None when it cannot tell)."""
+        try:
+            result = self._request({"command": "lifecycle_progress", "since": 0, "wait_sec": 0.0},
+                                   timeout_sec=PROGRESS_PROBE_TIMEOUT_S)
+        except Exception:  # noqa: BLE001  # silent: a probe that fails counts as no progress
+            return None
+        seq = result.get("seq") if isinstance(result, dict) else None
+        return seq if isinstance(seq, int) else None
+
     def _request(self, payload: dict, timeout_sec: float | None = None) -> dict:
         timeout = self.request_timeout_sec if timeout_sec is None else timeout_sec
         payload = dict(payload)
         daemon_timeout = float(os.environ.get("III_SYSTEM_DAEMON_REQUEST_TIMEOUT_SEC", str(timeout)))
         payload.setdefault("daemon_timeout_sec", max(timeout, daemon_timeout))
+        follow = payload.get("command") in LIFECYCLE_COMMANDS
+        last_seq = self._progress_seq() if follow else None
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(timeout)
             client.connect(str(self.socket_path))
             client.sendall((json.dumps(payload) + "\n").encode("utf-8"))
             data = b""
-            try:
-                while not data.endswith(b"\n"):
+            while not data.endswith(b"\n"):
+                try:
                     chunk = client.recv(4096)
-                    if not chunk:
-                        break
-                    data += chunk
-            except socket.timeout as exc:
-                raise RuntimeError(
-                    f"Timed out waiting for system daemon response to '{payload.get('command')}' after {timeout:.1f}s"
-                ) from exc
+                except socket.timeout as exc:
+                    if follow:
+                        # Still running? Keep waiting while the operation moves.
+                        seq = self._progress_seq()
+                        if seq is not None and seq != last_seq:
+                            last_seq = seq
+                            continue
+                        raise RuntimeError(
+                            f"System daemon command '{payload.get('command')}' made no progress for {timeout:.1f}s"
+                        ) from exc
+                    raise RuntimeError(
+                        f"Timed out waiting for system daemon response to '{payload.get('command')}' after {timeout:.1f}s"
+                    ) from exc
+                if not chunk:
+                    break
+                data += chunk
         if not data:
             raise RuntimeError("No response from system daemon.")
         response = json.loads(data.decode("utf-8"))

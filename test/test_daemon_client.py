@@ -239,3 +239,59 @@ def test_lifecycle_requests_carry_their_operation_and_the_progress_is_a_long_pol
         server.shutdown()
         server.server_close()
         thread.join(timeout=1.0)
+
+
+
+def _slow_boot_server(socket_path, *, progressing: bool, boot_s: float):
+    import time as _time
+
+    state = {"seq": 0}
+
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            request = json.loads(self.rfile.readline().decode("utf-8"))
+            if request["command"] == "lifecycle_progress":
+                if progressing:
+                    state["seq"] += 1
+                result = {"operation": None, "events": [], "seq": state["seq"]}
+            elif request["command"] == "boot":
+                _time.sleep(boot_s)
+                result = {"booted": True}
+            else:
+                result = {"echo": request}
+            self.wfile.write((json.dumps({"ok": True, "result": result}) + "\n").encode("utf-8"))
+
+    server = socketserver.ThreadingUnixStreamServer(str(socket_path), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread
+
+
+def _boot_with(tmp_path, monkeypatch, *, progressing: bool):
+    socket_path = tmp_path / "daemon.sock"
+    monkeypatch.setenv("III_SYSTEM_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("III_SYSTEM_DAEMON_SOCKET", str(socket_path))
+    # The 240 s of the workstation boot, scaled down: the boot takes four times as long.
+    monkeypatch.setenv("III_SYSTEM_DAEMON_CLIENT_TIMEOUT_SEC", "0.3")
+    server, thread = _slow_boot_server(socket_path, progressing=progressing, boot_s=1.2)
+    try:
+        client = DaemonClient()
+        monkeypatch.setattr(client, "ensure_running", lambda *args, **kwargs: None)
+        return client.boot("sim")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_a_boot_longer_than_the_client_timeout_succeeds_while_the_daemon_makes_progress(tmp_path, monkeypatch):
+    # Workstation 2026-12-10: "Boot succeeded in 254.3 s" after the CLI had
+    # reported FAILED at 240 s.
+    assert _boot_with(tmp_path, monkeypatch, progressing=True) == {"booted": True}
+
+
+def test_a_boot_without_progress_times_out_on_the_stall(tmp_path, monkeypatch):
+    import pytest
+
+    with pytest.raises(RuntimeError, match="made no progress for 0.3s"):
+        _boot_with(tmp_path, monkeypatch, progressing=False)
