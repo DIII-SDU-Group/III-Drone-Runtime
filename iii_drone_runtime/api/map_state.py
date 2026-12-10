@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from math import atan2, cos, degrees, pi, sin
 from threading import RLock
+import logging
 from typing import Any, Callable
 
 from iii_drone_contracts import (
@@ -40,6 +41,10 @@ class _NoLiveLines:
 
 _NO_LIVE_LINES = _NoLiveLines()
 
+_LOGGER = logging.getLogger("iii_drone_runtime.map")
+# A transform this much older than the newest one means time went back (a
+# SIM restart): tf2's cache keeps 10 s.
+TF_TIME_RESET_S = 10.0
 STORED_POWERLINE_OVERVIEW_SERVICE = "/mission/powerline_overview_provider/get_powerline_overview"
 
 
@@ -118,6 +123,8 @@ class RuntimeMapAggregator:
         self._stored_overview_request_pending = False
         self._live_powerline_publisher_available = False
         self._tf_buffer: Any | None = None
+        self._tf_newest_stamp_s: float | None = None
+        self._tf_resets = 0
 
     def subscribe(self, node: Any) -> list[Any]:
         try:
@@ -186,6 +193,26 @@ class RuntimeMapAggregator:
 
     def _handle_tf(self, message: Any) -> None:
         for transform in message.transforms:
+            stamp = transform.header.stamp
+            seconds = float(stamp.sec) + float(stamp.nanosec) * 1e-9
+            if seconds <= 0.0 and self._tf_newest_stamp_s:
+                # No time: tf2 files it at time 0, older than every stamped
+                # transform in the cache, and warns TF_OLD_DATA for each one.
+                continue
+            newest = self._tf_newest_stamp_s
+            if newest is not None and seconds < newest - TF_TIME_RESET_S:
+                # Time went back (a SIM restart while this API runs): the cache
+                # holds the old run's transforms, which would reject every new
+                # one (TF_OLD_DATA, 2700 lines a minute) and serve stale poses.
+                self._tf_buffer.clear()
+                self._tf_newest_stamp_s = None
+                self._tf_resets += 1
+                _LOGGER.info(
+                    "Map: transforms went back in time (%.1f s after %.1f s; a SIM restart): cleared the transform cache",
+                    seconds, newest,
+                )
+            if self._tf_newest_stamp_s is None or seconds > self._tf_newest_stamp_s:
+                self._tf_newest_stamp_s = seconds
             self._tf_buffer.set_transform(transform, "default_authority")
 
     def _handle_tf_static(self, message: Any) -> None:
