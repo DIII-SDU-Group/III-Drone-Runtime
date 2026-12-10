@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import socket
 import ipaddress
 from collections.abc import Callable
@@ -11,6 +12,8 @@ from iii_drone_contracts import API_VERSION
 
 
 RUNTIME_API_SERVICE_TYPE = "_iii-runtime-api._tcp.local."
+
+LOGGER = logging.getLogger("iii_drone_runtime.mdns")
 
 
 def runtime_api_service_name(instance_name: str, service_type: str = RUNTIME_API_SERVICE_TYPE) -> str:
@@ -102,12 +105,30 @@ class RuntimeApiAdvertiser:
             properties=properties,
             server=self.server_name_resolver(),
         )
-        zeroconf = self.zeroconf_factory()
+        requested = service_info.name
         try:
-            zeroconf.register_service(service_info)
-        except Exception:
-            zeroconf.close()
-            raise
+            zeroconf = self.zeroconf_factory()
+        except Exception as exc:
+            LOGGER.warning("mDNS advertisement unavailable: %s; the Runtime API runs without it "
+                           "(clients reach it by its address)", exc)
+            return
+        try:
+            # Another runtime advertising the same instance name on this
+            # network (zeroconf's NonUniqueNameException) ended this process at
+            # startup: take the next free name ("<name>-2") instead.
+            zeroconf.register_service(service_info, allow_name_change=True)
+        except Exception as exc:
+            try:
+                zeroconf.close()
+            except Exception:  # silent: the advertisement is already given up and logged below
+                pass
+            LOGGER.warning("mDNS advertisement of %s failed: %s: %s; the Runtime API runs without it "
+                           "(clients reach it by its address)", requested, type(exc).__name__, exc)
+            return
+        if service_info.name != requested:
+            LOGGER.warning("mDNS name %s is taken on this network; advertised as %s", requested, service_info.name)
+        else:
+            LOGGER.info("advertised over mDNS as %s", service_info.name)
         self._zeroconf = zeroconf
         self._service_info = service_info
 
@@ -120,6 +141,8 @@ class RuntimeApiAdvertiser:
             return
         try:
             zeroconf.unregister_service(service_info)
+        except Exception as exc:
+            LOGGER.warning("mDNS unregistration of %s failed: %s", service_info.name, exc)
         finally:
             zeroconf.close()
 
