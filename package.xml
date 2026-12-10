@@ -11,6 +11,7 @@
   <exec_depend>iii_drone_contracts</exec_depend>
   <exec_depend>iii_drone_supervision</exec_depend>
   <exec_depend>iii_drone_interfaces</exec_depend>
+  <exec_depend>magnetic_charger_gripper_interfaces</exec_depend>
   <exec_depend>python3-pydantic</exec_depend>
   <exec_depend>python3-websockets</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
