@@ -60,6 +60,8 @@ SERVICE_DISCOVERY_TIMEOUT_SECONDS = 0.2
 SERVICE_RESPONSE_TIMEOUT_SECONDS = ONBOARD_SERVICE_RESPONSE_TIMEOUT_SECONDS
 CONFIGURATION_TRANSACTION_TIMEOUT_SECONDS = 30.0
 MANIFEST_CACHE_TTL_SECONDS = 15.0
+# The configuration server's active-set feed (iii_drone_configuration.flight_record_feed).
+ACTIVE_SET_TOPIC = "/configuration/configuration_server/active_set"
 _SHA256_PATTERN = re.compile(r"^[a-f0-9]{64}$")
 
 
@@ -552,6 +554,16 @@ class RosConfigurationServerAdapter:
         self._client_node: Any | None = None
         self._manifest_lock = threading.RLock()
         self._manifest_cache: tuple[float, ConfigurationManifest] | None = None
+        # The server's active-set feed (published after every change, also
+        # by writers that bypass this API: MCP, ROS services, a cold restart's
+        # confirmation) moves this; a cached manifest from before is stale.
+        # Workstation 2026-12-10: within the cache's 15 s after an MCP write,
+        # iii config status showed no pending value and the cold restart was
+        # refused with "no constant parameter changes are pending".
+        self._feed_generation = 0
+        self._manifest_generation = -1
+        self._feed_subscription: Any | None = None
+        self._feed_node: Any | None = None
 
     def manifest(self) -> ConfigurationManifest:
         with self._manifest_lock:
@@ -568,13 +580,39 @@ class RosConfigurationServerAdapter:
             manifest = self._cached_manifest()
             return {name: copy.deepcopy(manifest_parameter_value(manifest, name)) for name in names}
 
+    def _on_active_set(self, _message: Any) -> None:
+        # No lock: a plain counter, read by _cached_manifest.
+        self._feed_generation += 1
+
+    def _ensure_feed_subscription(self) -> None:
+        node = self.node_provider() if self.node_provider is not None else self.node
+        if node is None or node is self._feed_node:
+            return
+        self._feed_node = node
+        if not callable(getattr(node, "create_subscription", None)):
+            return  # silent: a node without subscriptions (tests): the TTL alone bounds the cache
+        try:
+            from rclpy.qos import DurabilityPolicy, QoSProfile
+            from std_msgs.msg import String
+        except Exception:  # silent: without rclpy the TTL alone bounds the cache
+            return
+        self._feed_subscription = node.create_subscription(
+            String,
+            ACTIVE_SET_TOPIC,
+            self._on_active_set,
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+        )
+
     def _cached_manifest(self) -> ConfigurationManifest:
         """The cached manifest itself (callers hold _manifest_lock and must not mutate it)."""
         with self._manifest_lock:
+            self._ensure_feed_subscription()
             now = time.monotonic()
+            generation = self._feed_generation
             if (
                 self._manifest_cache is not None
                 and now - self._manifest_cache[0] < MANIFEST_CACHE_TTL_SECONDS
+                and self._manifest_generation == generation
             ):
                 return self._manifest_cache[1]
             raw_manifest = self._load_yaml_service(
@@ -620,7 +658,14 @@ class RosConfigurationServerAdapter:
                 label="configuration tuning session status",
             )
             _validate_session_status(session_status)
-            if pending_boot_values != session_status["pending_boot_values"]:
+            # Pending a restart: the durable values, plus a boot-only value a
+            # running node holds otherwise than the value in force (the
+            # server reports both; the durable ones must all be there).
+            durable_pending = session_status["pending_boot_values"]
+            if any(
+                name not in pending_boot_values or pending_boot_values[name] != value
+                for name, value in durable_pending.items()
+            ):
                 raise RuntimeError(
                     "configuration pending boot services disagree on durable state"
                 )
@@ -634,6 +679,7 @@ class RosConfigurationServerAdapter:
                 tuning_session=session_status,
             )
             self._manifest_cache = (time.monotonic(), manifest)
+            self._manifest_generation = generation
             return manifest
 
     def apply(self, request: ConfigurationApplyRequest) -> ConfigurationApplyResponse:
@@ -1092,8 +1138,11 @@ class ConfigurationRuntimeController:
                 ],
                 status=ConfigurationStatus(configuration_server_available=False),
             )
+        # An edit is keyed by its parameter name: a managed parameter has one
+        # value whichever nodes declare it, and the node a manifest attributes
+        # it to is advisory (a client may hold an earlier manifest).
         definitions = {
-            (parameter.node_id, parameter.name): parameter
+            parameter.name: parameter
             for node in manifest.nodes
             for group in node.groups
             for parameter in group.parameters
@@ -1101,7 +1150,7 @@ class ConfigurationRuntimeController:
         denied: dict[tuple[str, str], ParameterApplyResult] = {}
         allowed: list[ParameterEdit] = []
         for edit in request.edits:
-            definition = definitions.get((edit.node_id, edit.name))
+            definition = definitions.get(edit.name)
             if definition is None:
                 denied[(edit.node_id, edit.name)] = ParameterApplyResult(
                     node_id=edit.node_id,
@@ -1132,14 +1181,14 @@ class ConfigurationRuntimeController:
             if allowed
             else None
         )
-        applied_by_key = (
-            {(result.node_id, result.name): result for result in applied.results}
+        applied_by_name = (
+            {result.name: result for result in applied.results}
             if applied
             else {}
         )
         results = [
             denied.get((edit.node_id, edit.name))
-            or applied_by_key[(edit.node_id, edit.name)]
+            or applied_by_name[edit.name].model_copy(update={"node_id": edit.node_id})
             for edit in request.edits
         ]
         status = applied.status if applied else manifest.status

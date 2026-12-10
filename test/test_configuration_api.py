@@ -566,6 +566,15 @@ def test_ros_configuration_adapter_caches_manifest_and_invalidates_after_mutatio
     adapter.manifest()
     assert calls == {"yaml": 4, "files": 2, "snapshots": 2, "pending": 2, "session": 2}
 
+    # A change the server announces on its active-set feed (also one made by
+    # a writer that bypasses this API: MCP, ROS services) makes the cached
+    # manifest stale at once, not after the TTL (E5, workstation 2026-12-10).
+    adapter._on_active_set(object())
+    adapter.manifest()
+    assert calls == {"yaml": 6, "files": 3, "snapshots": 3, "pending": 3, "session": 3}
+    adapter.manifest()
+    assert calls == {"yaml": 6, "files": 3, "snapshots": 3, "pending": 3, "session": 3}
+
     # Read-only lookups (mission state, several per vehicle-control refresh)
     # use the cached manifest without copying it.
     def copy_refused(*_args, **_kwargs):
@@ -581,7 +590,7 @@ def test_ros_configuration_adapter_caches_manifest_and_invalidates_after_mutatio
     assert configuration_module.manifest_parameter_values(adapter, ("/control/gain",)) == {
         "/control/gain": gain
     }
-    assert calls == {"yaml": 4, "files": 2, "snapshots": 2, "pending": 2, "session": 2}
+    assert calls == {"yaml": 6, "files": 3, "snapshots": 3, "pending": 3, "session": 3}
 
 
 def test_configuration_transport_rejects_noncanonical_or_extended_session_status():
@@ -1464,3 +1473,105 @@ def test_the_runtime_recognizes_the_servers_not_running_message():
     assert configuration_tuning.NOT_RUNNING_MESSAGE.startswith(
         configuration_module.NOT_RUNNING_RESULT_PREFIX
     )
+
+
+
+def test_an_edit_is_keyed_by_its_parameter_name_not_the_attributed_node():
+    # E7, workstation 2026-12-10: after a restart of the configuration server
+    # the manifest briefly attributed parameters to other nodes, and an apply
+    # keyed on the earlier attribution was refused ("not present in the
+    # manifest"). The node is advisory; the name is the key.
+    adapter = _FakeConfigurationServer()
+    client = _client(adapter)
+    headers = _headers(client)
+
+    payload = _apply(
+        client,
+        headers,
+        {"edits": [{"node_id": "an/earlier/attribution", "name": "/control/gains/p", "value": 1.7}]},
+    )
+    assert payload["ok"] is True
+    assert payload["results"][0]["success"] is True
+    assert payload["results"][0]["node_id"] == "an/earlier/attribution"
+
+    unknown = _apply(
+        client,
+        headers,
+        {"edits": [{"node_id": "controller", "name": "/control/no_such_parameter", "value": 1.0}]},
+    )
+    assert unknown["ok"] is False
+
+
+
+def _session_json(pending: dict) -> str:
+    return json.dumps(
+        {
+            "schema": "iii.configuration-session-status/v1",
+            "session_id": None,
+            "baseline_id": None,
+            "target_id": "sim",
+            "runtime_profile": "sim",
+            "release_id": "a" * 64,
+            "workspace_id": "workspace-test",
+            "manifest_id": "b" * 64,
+            "revision": 0,
+            "wal_sequence": 0,
+            "wal_checksum": None,
+            "created_at": None,
+            "updated_at": None,
+            "active_values": {},
+            "persisted_values": {},
+            "pending_boot_values": pending,
+            "divergent": False,
+            "divergent_observations": {},
+            "last_result": None,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _adapter_reporting(monkeypatch, *, reported: dict, durable: dict):
+    adapter = RosConfigurationServerAdapter(node=object())
+    monkeypatch.setattr(
+        adapter, "_load_yaml_service",
+        lambda _type, name, _attr: (
+            {"control": {"gain": {"type": "float", "value": 1.0, "constant": True}}}
+            if name == "get_parameter_yaml" else {"/control/gain": ["/controller"]}
+        ),
+    )
+    monkeypatch.setattr(adapter, "_current_files", lambda: ("tracked/default.yaml", "tracked/default.yaml"))
+    monkeypatch.setattr(adapter, "list_snapshots", lambda: [])
+    monkeypatch.setattr(
+        adapter, "_call_service",
+        lambda _type, name: {
+            "request": object(),
+            "call": lambda _request: (
+                SimpleNamespace(pending_parameters_yaml=json.dumps(reported))
+                if name == "get_pending_boot_parameters"
+                else SimpleNamespace(success=True, message="", session_json=_session_json(durable))
+            ),
+        },
+    )
+    return adapter
+
+
+def test_pending_in_the_manifest_is_the_servers_in_force_comparison(monkeypatch):
+    # E5: the flight record (the server's feed), iii config status and the
+    # cold-restart gate (both the manifest) read one comparison: the server's
+    # pending values, durable ones and a boot-only value a running node holds
+    # otherwise than the value in force. A node's other value used to make the
+    # manifest fail ("disagree on durable state").
+    adapter = _adapter_reporting(monkeypatch, reported={"/control/gain": 2.0}, durable={})
+    manifest = adapter.manifest()
+    assert manifest.status.pending_restart is True
+
+    agreeing = _adapter_reporting(
+        monkeypatch, reported={"/control/gain": 2.0}, durable={"/control/gain": 2.0})
+    assert agreeing.manifest().status.pending_restart is True
+
+    import pytest
+
+    missing = _adapter_reporting(monkeypatch, reported={}, durable={"/control/gain": 2.0})
+    with pytest.raises(RuntimeError, match="disagree on durable state"):
+        missing.manifest()
