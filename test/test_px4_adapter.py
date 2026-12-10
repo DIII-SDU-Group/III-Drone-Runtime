@@ -26,16 +26,27 @@ class _ConnectionState:
 
 
 class _FakeCore:
+    """mavsdk_server's connection-state stream: it reports PX4 lost and back
+    on the same subscription; it ends only when the server goes away."""
+
     def __init__(self):
         self.disconnect = asyncio.Event()
+        self.reconnect = asyncio.Event()
+        self.server_gone = asyncio.Event()
         self.calls = 0
+        self.closed_streams = 0
 
     async def connection_state(self):
         self.calls += 1
-        yield _ConnectionState(True)
-        if self.calls > 1:
+        try:
+            yield _ConnectionState(True)
             await self.disconnect.wait()
             yield _ConnectionState(False)
+            await self.reconnect.wait()
+            yield _ConnectionState(True)
+            await self.server_gone.wait()
+        finally:
+            self.closed_streams += 1
 
 
 class _FakeTelemetry:
@@ -177,7 +188,10 @@ def test_px4_adapter_connects_persistently_and_executes_commands():
     asyncio.run(scenario())
 
 
-def test_px4_adapter_reconnects_after_link_loss():
+def test_px4_adapter_keeps_its_one_connection_subscription_through_a_px4_link_loss():
+    """mavsdk_server never drops a connection-state subscription and calls all
+    of them at every new one: one per System, never one per reconnect."""
+
     async def scenario():
         systems = [_FakeSystem(), _FakeSystem()]
         first = systems[0]
@@ -194,10 +208,49 @@ def test_px4_adapter_reconnects_after_link_loss():
         await adapter.start()
         await _wait_for(lambda: adapter.status().command_available)
         first.disconnect()
+        await _wait_for(lambda: not adapter.status().connected)
+        assert adapter.status().degraded_reason == "PX4 MAVSDK connection lost"
+        with pytest.raises(RuntimeError):
+            await adapter.arm()
+        first.core.reconnect.set()
+        await _wait_for(lambda: adapter.status().command_available)
+        await adapter.arm()
+
+        assert first.commands == ["arm"]
+        assert first.closed is False and len(systems) == 1
+        assert first.core.calls == 1
+        assert adapter.status().reconnect_attempts == 1
+        await adapter.stop()
+        assert first.core.closed_streams == 1
+
+    asyncio.run(scenario())
+
+
+def test_px4_adapter_reconnects_with_a_fresh_system_when_the_server_goes_away():
+    async def scenario():
+        systems = [_FakeSystem(), _FakeSystem()]
+        first, second = systems
+
+        async def factory(endpoint):
+            return systems.pop(0)
+
+        adapter = PersistentPx4CommandAdapter(
+            endpoint="udp://test",
+            system_factory=factory,
+            reconnect_backoff_seconds=0.01,
+        )
+
+        await adapter.start()
+        await _wait_for(lambda: adapter.status().command_available)
+        first.disconnect()
+        first.core.reconnect.set()
+        first.core.server_gone.set()
         await _wait_for(lambda: first.closed and len(systems) == 0 and adapter.status().command_available)
 
-        assert first.closed is True
         assert adapter.status().reconnect_attempts >= 2
+        assert first.core.calls == 1 and first.core.closed_streams == 1
+        await adapter.arm()
+        assert second.commands == ["arm"]
         await adapter.stop()
 
     asyncio.run(scenario())
