@@ -184,7 +184,7 @@ class RosGripperServiceAdapter:
         self._client_node = None
 
     def command(self, command: str, *, operator_override: bool = False) -> dict[str, Any]:
-        from iii_drone_interfaces.srv import GripperCommand
+        from magnetic_charger_gripper_interfaces.srv import GripperCommand
         node = self.node_provider()
         if node is None:
             raise RuntimeError("runtime ROS node is not available for gripper commands")
@@ -286,7 +286,7 @@ class PayloadStatusCache:
         # 50 Hz state topics; the cache only needs the newest value.
         try:
             from std_msgs.msg import Float32
-            from iii_drone_interfaces.msg import ChargerOperatingMode, ChargerStatus, GripperStatus
+            from magnetic_charger_gripper_interfaces.msg import ChargerOperatingMode, ChargerStatus, GripperStatus
         except Exception:  # silent: not installed in this environment; the fallback stands in
             return []
         return [
@@ -301,7 +301,7 @@ class PayloadStatusCache:
     def _subscribe_commanded(self, node: Any) -> list[Any]:
         # Latched by the node (reliable, transient local, depth 1).
         try:
-            from iii_drone_interfaces.msg import GripperCommandState
+            from magnetic_charger_gripper_interfaces.msg import GripperCommandState
             from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
         except Exception:  # silent: not installed in this environment; the fallback stands in
             return []
