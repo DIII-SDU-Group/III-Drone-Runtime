@@ -487,3 +487,59 @@ def test_map_shows_no_live_lines_while_the_mapper_holds_them():
         held.estimate = estimate
         aggregator.handle_live_powerline(held, now=now)
         assert aggregator.state(now=now, force=True).live_conductors == []
+
+
+
+def test_transforms_that_go_back_in_time_clear_the_cache():
+    # W7 early pass 2, 10.5: after a SIM restart (sim time back to 0) while the
+    # Runtime API ran, its transform cache held the earlier run's transforms:
+    # every new one was refused with TF_OLD_DATA (2700 lines a minute in the
+    # API's journal) and lookups served the old run's poses.
+    import pytest
+
+    tf2_msgs = pytest.importorskip("tf2_msgs.msg")
+    geometry_msgs = pytest.importorskip("geometry_msgs.msg")
+    pytest.importorskip("tf2_ros")
+
+    class _RecordingNode:
+        def __init__(self):
+            self.callbacks = {}
+
+        def create_subscription(self, msg_type, topic, callback, qos):
+            del msg_type, qos
+            self.callbacks.setdefault(topic, []).append(callback)
+            return topic
+
+    node = _RecordingNode()
+    aggregator = RuntimeMapAggregator(map_frame_id="world")
+    aggregator.subscribe(node)
+    [tf_callback] = node.callbacks["/tf"]
+
+    def _tf(seconds, x):
+        transform = geometry_msgs.TransformStamped()
+        transform.header.frame_id = "world"
+        transform.child_frame_id = "drone"
+        transform.header.stamp.sec = int(seconds)
+        transform.transform.translation.x = x
+        transform.transform.rotation.w = 1.0
+        return tf2_msgs.TFMessage(transforms=[transform])
+
+    def latest_x():
+        from rclpy.time import Time
+
+        return aggregator._tf_buffer.lookup_transform("world", "drone", Time()).transform.translation.x
+
+    for second in range(590, 601):
+        tf_callback(_tf(second, 1.0))
+    assert latest_x() == 1.0
+    # A transform without a time is left out once stamped ones are cached.
+    tf_callback(_tf(0, 9.0))
+    assert latest_x() == 1.0 and aggregator._tf_resets == 0
+    # The SIM restarted: time is back near 0.
+    tf_callback(_tf(5, 2.0))
+    tf_callback(_tf(6, 3.0))
+    assert aggregator._tf_resets == 1
+    assert latest_x() == 3.0
+    # Ordinary out-of-order delivery within the cache does not clear it.
+    tf_callback(_tf(4, 2.5))
+    assert aggregator._tf_resets == 1
