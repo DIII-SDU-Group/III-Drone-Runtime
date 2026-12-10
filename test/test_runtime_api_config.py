@@ -1,3 +1,4 @@
+import logging
 from fastapi.testclient import TestClient
 from iii_drone_contracts import API_VERSION
 
@@ -149,7 +150,8 @@ class _FakeZeroconf:
         self.unregistered = None
         self.closed = False
 
-    def register_service(self, service_info) -> None:
+    def register_service(self, service_info, allow_name_change=False) -> None:
+        self.allow_name_change = allow_name_change
         self.registered = service_info
 
     def unregister_service(self, service_info) -> None:
@@ -249,3 +251,59 @@ def test_identity_matches_advertised_metadata_and_does_not_expose_operational_st
     assert "system" not in identity
     assert "vehicle" not in identity
     assert TestClient(app).get("/runtime/status").status_code == 200
+
+
+class _ClashingZeroconf(_FakeZeroconf):
+    """Another runtime holds the name: zeroconf renames with allow_name_change, else raises."""
+
+    def register_service(self, service_info, allow_name_change=False) -> None:
+        if not allow_name_change:
+            raise RuntimeError("NonUniqueNameException")
+        service_info.name = service_info.name.replace("Runtime One.", "Runtime One-2.", 1)
+        self.registered = service_info
+
+
+class _FailingZeroconf(_FakeZeroconf):
+    def register_service(self, service_info, allow_name_change=False) -> None:
+        raise OSError("no multicast route")
+
+
+def _advertiser(zeroconf):
+    return RuntimeApiAdvertiser(
+        runtime_id="runtime-1",
+        runtime_name="Runtime One",
+        profile="sim",
+        bind_host="10.0.0.2",
+        port=8765,
+        instance_name="Runtime One",
+        system_id="drone-1",
+        zeroconf_factory=lambda: zeroconf,
+        service_info_factory=_FakeServiceInfo,
+        server_name_resolver=lambda: "drone-1.local.",
+    )
+
+
+def test_a_taken_mdns_name_is_renamed_not_fatal(caplog, monkeypatch):
+    """Two runtimes with one instance name on a LAN: the second crash-looped at startup."""
+    # ROS's launch logger class (launch_testing plugin) does not propagate.
+    monkeypatch.setattr(logging.getLogger("iii_drone_runtime.mdns"), "propagate", True)
+    caplog.set_level("INFO", logger="iii_drone_runtime.mdns")
+    zeroconf = _ClashingZeroconf()
+    advertiser = _advertiser(zeroconf)
+    advertiser.start()
+    assert zeroconf.registered.name.startswith("Runtime One-2.")
+    assert any("is taken on this network; advertised as Runtime One-2." in r.getMessage() for r in caplog.records)
+    advertiser.stop()
+    assert zeroconf.unregistered is zeroconf.registered and zeroconf.closed
+
+
+def test_a_failed_mdns_registration_leaves_the_api_running(caplog, monkeypatch):
+    # ROS's launch logger class (launch_testing plugin) does not propagate.
+    monkeypatch.setattr(logging.getLogger("iii_drone_runtime.mdns"), "propagate", True)
+    caplog.set_level("INFO", logger="iii_drone_runtime.mdns")
+    zeroconf = _FailingZeroconf()
+    advertiser = _advertiser(zeroconf)
+    advertiser.start()  # no exception: the API starts without the advertisement
+    assert zeroconf.closed is True
+    assert [r.levelname for r in caplog.records] == ["WARNING"]
+    advertiser.stop()  # nothing to unregister
