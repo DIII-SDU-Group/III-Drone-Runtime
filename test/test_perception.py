@@ -345,9 +345,42 @@ def test_powerline_overview_update_uses_typed_service_adapter():
 
     assert response.json()["accepted"] is True
     assert overview_service.requests == [7]
-    # The stored overview no longer needs the live lines: the mapper stops
-    # (a freeze kept drone-fixed lines published while the aircraft flew on).
-    assert pl_service.commands == [("stop", False)]
+    # Storing the overview only stores it: no freeze and no stop (user
+    # decision 2026-12-11); the mapper keeps its state.
+    assert pl_service.commands == []
+
+
+def test_storing_overviews_never_commands_the_pl_mapper():
+    # Neither a stored powerline overview, a refused one, nor a pylon capture
+    # changes the PL mapper's state.
+    pl_service = _FakePLMapperService()
+    pylon_service = _FakePylonService()
+
+    class _RefusingOverviewService(_FakeOverviewService):
+        def update(self, *, timeout_s, flight_id=""):
+            super().update(timeout_s=timeout_s, flight_id=flight_id)
+            return {"success": False, "message": "no fresh measured powerline sample"}
+
+    for overview_service in (_FakeOverviewService(), _RefusingOverviewService()):
+        client = _client(overview_service=overview_service, pl_service=pl_service, pylon_service=pylon_service)
+        headers = _headers(client)
+        client.post(
+            "/commands/actions/start",
+            headers=headers,
+            json={"request_id": "overview-store", "command_id": CommandId.POWERLINE_OVERVIEW_UPDATE.value},
+        )
+        client.post(
+            "/commands/actions/start",
+            headers=headers,
+            json={
+                "request_id": "pylon-capture",
+                "command_id": CommandId.PYLON_CAPTURE_CURRENT.value,
+                "parameters": {"pylon_id": 1},
+            },
+        )
+        assert overview_service.requests == [5]
+    assert len(pylon_service.captures) == 2
+    assert pl_service.commands == []
 
 
 def test_powerline_overview_readiness_rejection_is_retryable():
