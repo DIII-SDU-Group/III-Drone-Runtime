@@ -31,13 +31,11 @@ class RuntimeRosExecutor:
         *,
         rclpy_module: Any | None = None,
         event_log: RuntimeEventLog | None = None,
-        executor_threads: int = 2,
         executor_yield_seconds: float = 0.001,
         sample_rate_hz: float = DEFAULT_SAMPLE_RATE_HZ,
     ):
         self._rclpy = rclpy_module
         self._event_log = event_log or RuntimeEventLog()
-        self._executor_threads = executor_threads
         self._executor_yield_seconds = executor_yield_seconds
         self._sample_rate_hz = sample_rate_hz
         self._queue: Queue[tuple[str, dict]] = Queue()
@@ -70,7 +68,12 @@ class RuntimeRosExecutor:
         try:
             if hasattr(self._rclpy, "init"):
                 self._rclpy.init(args=None)
-            self._executor = self._rclpy.executors.MultiThreadedExecutor(num_threads=self._executor_threads)
+            # One thread: the node's callbacks never wait on each other
+            # (service and action calls wait on HTTP threads, subscriptions
+            # and periodic work run on the sampler's thread), so service
+            # responses need no second thread. rclpy's MultiThreadedExecutor
+            # held the process's GIL for up to seconds at a time (N63).
+            self._executor = self._rclpy.executors.SingleThreadedExecutor()
             self._node = self._rclpy.create_node("iii_runtime_api")
             self._sampler = TopicSampler(self._rclpy, self._node, rate_hz=self._sample_rate_hz)
             register_sampler(self._node, self._sampler)
