@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -550,6 +552,14 @@ def _validate_position_operation(arguments: dict[str, Any], context: OperationRe
     return reasons
 
 
+# An object target's target_transform is the object relative to the aircraft
+# at the target: its translation is the stand-off. The trees use 1.5 m; a zero
+# offset (the former default when the transform was missing or, before
+# 2026-12-11, lost by the Mission node's argument parser) puts the aircraft on
+# the object.
+MINIMUM_OBJECT_STANDOFF_M = 0.5
+
+
 def _validate_target_operation(arguments: dict[str, Any], context: OperationReadinessContext) -> list[str]:
     reasons = []
     target_id = _target_id(arguments)
@@ -557,7 +567,34 @@ def _validate_target_operation(arguments: dict[str, Any], context: OperationRead
         reasons.append("target_id is required")
     elif context.available_target_ids is not None and target_id not in context.available_target_ids:
         reasons.append(f"target is unavailable: {target_id}")
+    standoff = _object_standoff_m(arguments)
+    if standoff is None:
+        reasons.append("target_transform translation must be numeric")
+    elif standoff < MINIMUM_OBJECT_STANDOFF_M:
+        reasons.append(
+            f"the target is {standoff:.2f} m from the object: an object target needs a stand-off "
+            f"(target_transform translation) of at least {MINIMUM_OBJECT_STANDOFF_M:.1f} m; "
+            "a zero offset puts the aircraft on the object"
+        )
     return reasons
+
+
+def _object_standoff_m(arguments: dict[str, Any]) -> float | None:
+    """The length of the target_transform translation (nested, under target, or flat keys)."""
+    source = arguments.get("target") if isinstance(arguments.get("target"), dict) else arguments
+    transform = source.get("target_transform")
+    translation = transform.get("translation") if isinstance(transform, dict) else None
+    components = []
+    for axis in ("x", "y", "z"):
+        if isinstance(translation, dict) and axis in translation:
+            value = translation[axis]
+        else:
+            value = source.get(f"target_transform_translation_{axis}", 0.0)
+        try:
+            components.append(float(value))
+        except (TypeError, ValueError):  # silent: reported as a rejection by the caller
+            return None
+    return math.sqrt(sum(component * component for component in components))
 
 
 def _validate_cable_id_operation(arguments: dict[str, Any], context: OperationReadinessContext) -> list[str]:
