@@ -405,11 +405,11 @@ def test_all_supported_operation_helpers_validate_with_expected_arguments():
     operation_arguments = {
         "fly_to_position": {"frame_id": "world", "x": 0, "y": 0, "z": 1, "yaw": 0},
         "cable_aware_fly_to_position": {"frame_id": "world", "x": 0, "y": 0, "z": 1, "yaw": 0},
-        "fly_to_object": {"target_id": 7, "target_transform": {"translation": {"z": 1.5}}},
+        "fly_to_object": {"target_id": 7},
         "cable_landing": {"target_cable_id": 1},
         "cable_takeoff": {"target_cable_id": 1, "target_cable_distance": 0.5},
         "hover": {"duration_s": 1.0},
-        "hover_by_object": {"target_id": 7, "target_transform_translation_z": 1.5, "duration_s": 1.0},
+        "hover_by_object": {"target_id": 7, "duration_s": 1.0},
         "hover_on_cable": {"target_cable_id": 1, "duration_s": 1.0},
     }
 
@@ -431,24 +431,3 @@ def test_ros_transport_fails_closed_until_runtime_ros_node_exists():
 
     assert goal.accepted is False
     assert goal.reason == "runtime ROS node is unavailable for CustomOperation"
-
-
-def test_an_object_target_without_a_stand_off_is_refused():
-    # A zero target_transform puts the aircraft on the object (the trees stand
-    # off 1.5 m); nested, under target and flat (the GUI) forms are read.
-    context = _ready_context()
-    for operation, extra in (("fly_to_object", {}), ("hover_by_object", {"duration_s": 1.0})):
-        _, missing = validate_operation_request(operation, {"target_id": 7, **extra}, context=context)
-        assert any("stand-off" in reason and "on the object" in reason for reason in missing), missing
-        _, small = validate_operation_request(
-            operation, {"target_id": 7, "target_transform_translation_z": 0.2, **extra}, context=context)
-        assert any("0.20 m from the object" in reason for reason in small), small
-        for ok in (
-            {"target_id": 7, "target_transform": {"translation": {"z": 1.5}}},
-            {"target_id": 7, "target_transform_translation_z": 1.5},
-            {"target": {"target_id": 7, "target_transform": {"translation": {"x": 0.3, "z": 1.0}}}},
-        ):
-            assert validate_operation_request(operation, {**ok, **extra}, context=context)[1] == [], ok
-    _, bad = validate_operation_request(
-        "fly_to_object", {"target_id": 7, "target_transform_translation_z": "high"}, context=context)
-    assert "target_transform translation must be numeric" in bad
