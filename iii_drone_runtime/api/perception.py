@@ -622,21 +622,14 @@ class PerceptionCommandHandlers:
                     reset=bool(request.parameters.get("reset", False)),
                 )
             elif request.command_id == CommandId.POWERLINE_OVERVIEW_UPDATE.value:
+                # Storing the overview only stores it: the PL mapper keeps its
+                # state (user decision 2026-12-11). Before, the Runtime froze
+                # the mapper here (2026-12-08: the frozen lines followed the
+                # aircraft for 23 minutes) and then stopped it.
                 result = self.overview_service.update(
                     timeout_s=int(request.parameters.get("timeout_s", 5)),
                     flight_id=self._flight_id(),
                 )
-                if result.get("success"):
-                    # The overview is stored; the live lines are not needed
-                    # any more. Freezing held them fixed relative to the drone
-                    # (meaningful only on the cable) and kept them published
-                    # as if current while the aircraft flew on (2026-12-08,
-                    # 23 minutes). A mission or the operator starts it again.
-                    stop = self.pl_mapper_service.command("stop")
-                    result["mapper_stop"] = stop
-                    if not stop.get("success", False):
-                        result["success"] = False
-                        result["message"] = "overview persisted but the PL mapper did not stop"
             elif request.command_id == CommandId.PYLON_CAPTURE_CURRENT.value:
                 result = self.pylon_service.capture_current(
                     pylon_id=int(request.parameters.get("pylon_id", 0)),
