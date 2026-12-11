@@ -271,3 +271,7 @@ flight. Otherwise the Runtime API only reads:
 - Logs: the runtime's log sources (`GET /logs/sources`, which names the flight
   as `session`) are the open flight's `logs/`: each node's `output.log` and
   the journals, else the newest flight's.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

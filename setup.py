@@ -27,7 +27,7 @@ setup(
     maintainer="ffn",
     maintainer_email="ffn@sdu.dk",
     description="Runtime-host daemon transport and iii-runtime-api service for III-Drone.",
-    license="Proprietary",
+    license="MIT",
     entry_points={
         "console_scripts": [
             "iii-runtime-api = iii_drone_runtime.api.main:main",

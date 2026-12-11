@@ -5,7 +5,7 @@
   <version>0.1.0</version>
   <description>Runtime-host daemon transport and iii-runtime-api service for III-Drone.</description>
   <maintainer email="ffn@sdu.dk">ffn</maintainer>
-  <license>Proprietary</license>
+  <license>MIT</license>
 
   <exec_depend>diagnostic_msgs</exec_depend>
   <exec_depend>iii_drone_contracts</exec_depend>
