@@ -1,3 +1,4 @@
+import logging
 from iii_drone_runtime.api.custom_operations import (
     POSITION_FRAMES,
     NonblockingCustomOperationClient,
@@ -431,3 +432,27 @@ def test_ros_transport_fails_closed_until_runtime_ros_node_exists():
 
     assert goal.accepted is False
     assert goal.reason == "runtime ROS node is unavailable for CustomOperation"
+
+
+def test_each_operation_result_is_logged_when_it_reaches_the_runtime_api(caplog, monkeypatch):
+    # N86 2026-12-12: the Custom Operation's result line and this one give the hop's latency
+    # from the flight record (the Runtime API's journal), for the GUI's operations in the field.
+    transport = _FakeTransport()
+    client = NonblockingCustomOperationClient(
+        transport=transport, readiness_provider=_ready_context, event_sink=lambda _event: None)
+    # ROS's launch logger class (launch_testing plugin) does not propagate.
+    monkeypatch.setattr(logging.getLogger("iii_drone_runtime.operations"), "propagate", True)
+    caplog.set_level("INFO", logger="iii_drone_runtime.operations")
+
+    ok = client.start("hover", {"duration_s": 2.0}, request_id="req-ok")
+    transport.result_callbacks["req-ok"]({"success": True})
+    failed = client.start("hover", {"duration_s": 2.0}, request_id="req-failed")
+    transport.result_callbacks["req-failed"]({"success": False, "error": "maneuver rejected"})
+
+    lines = [(record.levelname, record.getMessage()) for record in caplog.records
+             if record.name == "iii_drone_runtime.operations"]
+    assert lines[0][0] == "INFO"
+    assert lines[0][1].startswith("Custom operation hover succeeded after ")
+    assert f"operation {ok.operation_id}, request req-ok" in lines[0][1]
+    assert lines[1][0] == "WARNING"
+    assert lines[1][1].endswith(f"(operation {failed.operation_id}, request req-failed): maneuver rejected")

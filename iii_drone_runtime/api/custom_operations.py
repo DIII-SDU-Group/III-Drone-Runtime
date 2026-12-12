@@ -7,11 +7,15 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
+import logging
 import threading
 import uuid
 from typing import Any, Protocol
 
 from ..ros_services import ONBOARD_SERVICE_RESPONSE_TIMEOUT_SECONDS, runtime_reentrant_callback_group
+
+
+LOGGER = logging.getLogger("iii_drone_runtime.operations")
 
 
 def _utc_now() -> datetime:
@@ -448,6 +452,17 @@ class NonblockingCustomOperationClient:
             if self._active_operation_id == operation_id:
                 self._active_operation_id = None
             snapshot = self._copy_record(record)
+        # The time of this line is when the Custom Operation's result reached the Runtime API
+        # (and the GUI's operation status): with the Custom Operation's own result line it
+        # gives that hop's latency from the flight record (N86, 2026-12-12).
+        seconds = (snapshot.completed_at - snapshot.started_at).total_seconds()
+        if snapshot.status == "succeeded":
+            LOGGER.info("Custom operation %s succeeded after %.1f s (operation %s, request %s)",
+                        snapshot.operation, seconds, operation_id, snapshot.request_id)
+        else:
+            LOGGER.warning("Custom operation %s %s after %.1f s (operation %s, request %s): %s",
+                           snapshot.operation, snapshot.status, seconds, operation_id, snapshot.request_id,
+                           str(result.get("error") or "no error given"))
         self._emit(snapshot, "result", {"result": result})
 
     def events(self) -> list[OperationEvent]:
