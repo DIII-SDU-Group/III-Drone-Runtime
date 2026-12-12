@@ -26,36 +26,30 @@ class _ConnectionState:
 
 
 class _FakeCore:
-    """mavsdk_server's connection-state stream: it reports PX4 lost and back
-    on the same subscription; it ends only when the server goes away."""
+    """mavsdk_server's connection-state stream. The adapter must never open
+    one: the server never drops it (px4_adapter module docstring)."""
 
     def __init__(self):
-        self.disconnect = asyncio.Event()
-        self.reconnect = asyncio.Event()
-        self.server_gone = asyncio.Event()
         self.calls = 0
-        self.closed_streams = 0
 
     async def connection_state(self):
         self.calls += 1
-        try:
-            yield _ConnectionState(True)
-            await self.disconnect.wait()
-            yield _ConnectionState(False)
-            await self.reconnect.wait()
-            yield _ConnectionState(True)
-            await self.server_gone.wait()
-        finally:
-            self.closed_streams += 1
+        yield _ConnectionState(True)
+        await asyncio.Event().wait()
 
 
 class _FakeTelemetry:
+    """MAVSDK's telemetry: ``armed`` once per PX4 heartbeat while PX4 answers;
+    every stream ends when the server goes away."""
+
     def __init__(self, system):
         self.system = system
 
     async def armed(self):
-        async for value in self._changes(lambda: self.system.armed):
-            yield value
+        while not self.system.server_gone.is_set():
+            if self.system.px4_answers:
+                yield self.system.armed
+            await asyncio.sleep(self.system.heartbeat_s)
 
     async def flight_mode(self):
         async for value in self._changes(lambda: self.system.flight_mode):
@@ -74,9 +68,9 @@ class _FakeTelemetry:
     async def _changes(self, value_provider):
         missing = object()
         previous = missing
-        while True:
+        while not self.system.server_gone.is_set():
             current = value_provider()
-            if current != previous:
+            if current != previous and self.system.px4_answers:
                 previous = current
                 yield current
             await asyncio.sleep(0.005)
@@ -113,6 +107,9 @@ class _FakeSystem:
     def __init__(self):
         self.core = _FakeCore()
         self.telemetry = _FakeTelemetry(self)
+        self.px4_answers = True
+        self.heartbeat_s = 0.005
+        self.server_gone = asyncio.Event()
         self.action = _FakeAction(self)
         self.armed = False
         self.flight_mode = "POSITION"
@@ -130,22 +127,20 @@ class _FakeSystem:
         self.closed = True
 
     def disconnect(self):
-        self.core.disconnect.set()
+        """PX4 goes quiet (no heartbeats); the server keeps the System."""
+        self.px4_answers = False
+
+    def reconnect(self):
+        self.px4_answers = True
 
 
-class _NeverConnectCore:
-    async def connection_state(self):
-        await asyncio.Event().wait()
-        yield _ConnectionState(False)
+class _SilentSystem(_FakeSystem):
+    """A System on a server whose PX4 never answers (it went away after the
+    server discovered it)."""
 
-
-class _NeverConnectSystem:
     def __init__(self):
-        self.core = _NeverConnectCore()
-        self.closed = False
-
-    def close(self):
-        self.closed = True
+        super().__init__()
+        self.px4_answers = False
 
 
 async def _wait_for(predicate, timeout=1.0):
@@ -188,9 +183,10 @@ def test_px4_adapter_connects_persistently_and_executes_commands():
     asyncio.run(scenario())
 
 
-def test_px4_adapter_keeps_its_one_connection_subscription_through_a_px4_link_loss():
-    """mavsdk_server never drops a connection-state subscription and calls all
-    of them at every new one: one per System, never one per reconnect."""
+def test_px4_adapter_follows_the_heartbeat_through_a_px4_link_loss_on_one_system(caplog):
+    """No connection-state subscription (mavsdk_server never drops one and calls
+    all of them at each PX4 discovery or timeout): PX4's heartbeat, through
+    telemetry.armed(), is the connection, and one System outlives a PX4 loss."""
 
     async def scenario():
         systems = [_FakeSystem(), _FakeSystem()]
@@ -203,27 +199,38 @@ def test_px4_adapter_keeps_its_one_connection_subscription_through_a_px4_link_lo
             endpoint="udp://test",
             system_factory=factory,
             reconnect_backoff_seconds=0.01,
+            heartbeat_timeout_seconds=0.05,
+            # As in service: the stale check fires with the heartbeat timeout
+            # and must not hide the loss from the watchdog.
+            stale_after_seconds=0.05,
         )
 
         await adapter.start()
         await _wait_for(lambda: adapter.status().command_available)
         first.disconnect()
-        await _wait_for(lambda: not adapter.status().connected)
-        assert adapter.status().degraded_reason == "PX4 MAVSDK connection lost"
+        await _wait_for(lambda: adapter.status().degraded_reason == "PX4 MAVSDK connection lost", timeout=0.5)
+        assert not adapter.status().connected
         with pytest.raises(RuntimeError):
             await adapter.arm()
-        first.core.reconnect.set()
+        first.reconnect()
         await _wait_for(lambda: adapter.status().command_available)
         await adapter.arm()
 
         assert first.commands == ["arm"]
         assert first.closed is False and len(systems) == 1
-        assert first.core.calls == 1
+        assert first.core.calls == 0
         assert adapter.status().reconnect_attempts == 1
+        streams = adapter.streams()
+        assert streams["client"] == "runtime_api"
+        assert set(streams["streams"]) >= {"armed", "flight_mode", "in_air"}
         await adapter.stop()
-        assert first.core.closed_streams == 1
 
-    asyncio.run(scenario())
+    with caplog.at_level("INFO", logger="iii_drone_runtime.px4_link"):
+        asyncio.run(scenario())
+    text = caplog.text
+    assert "no connection-state subscription" in text
+    assert "no PX4 heartbeat for" in text and "PX4 commands are refused" in text
+    assert "PX4 heartbeat back after" in text
 
 
 def test_px4_adapter_reconnects_with_a_fresh_system_when_the_server_goes_away():
@@ -238,17 +245,16 @@ def test_px4_adapter_reconnects_with_a_fresh_system_when_the_server_goes_away():
             endpoint="udp://test",
             system_factory=factory,
             reconnect_backoff_seconds=0.01,
+            heartbeat_timeout_seconds=0.05,
         )
 
         await adapter.start()
         await _wait_for(lambda: adapter.status().command_available)
-        first.disconnect()
-        first.core.reconnect.set()
-        first.core.server_gone.set()
+        first.server_gone.set()
         await _wait_for(lambda: first.closed and len(systems) == 0 and adapter.status().command_available)
 
-        assert adapter.status().reconnect_attempts >= 2
-        assert first.core.calls == 1 and first.core.closed_streams == 1
+        assert adapter.status().reconnect_attempts == 2
+        assert first.core.calls == 0 and second.core.calls == 0
         await adapter.arm()
         assert second.commands == ["arm"]
         await adapter.stop()
@@ -256,15 +262,17 @@ def test_px4_adapter_reconnects_with_a_fresh_system_when_the_server_goes_away():
     asyncio.run(scenario())
 
 
-def test_px4_adapter_bounds_never_connected_attempt_and_retries():
+def test_px4_adapter_waits_on_one_system_while_px4_never_answers():
+    """PX4 away after the server discovered it (a stopped SITL, a flight
+    controller off or rebooting): before 2026-12-12 an attempt timed out every
+    12 s and opened a fresh System, each leaving one connection-state
+    subscription and one blocked thread in mavsdk_server for good."""
+
     async def scenario():
         systems = []
-        calls = 0
 
         def factory(endpoint):
-            nonlocal calls
-            calls += 1
-            system = _NeverConnectSystem()
+            system = _SilentSystem()
             systems.append(system)
             return system
 
@@ -273,42 +281,78 @@ def test_px4_adapter_bounds_never_connected_attempt_and_retries():
             system_factory=factory,
             connection_timeout_seconds=0.03,
             reconnect_backoff_seconds=0.01,
+            heartbeat_timeout_seconds=0.05,
         )
         await adapter.start()
-        await _wait_for(
-            lambda: calls >= 2 and all(system.closed for system in systems),
-            timeout=0.5,
-        )
-        assert adapter.status().command_available is False
-        assert adapter.status().reconnect_attempts >= 2
-        assert all(system.closed for system in systems)
-        assert "timed out" in (adapter.status().last_error or "")
+        await asyncio.sleep(0.3)
+        status = adapter.status()
+        assert len(systems) == 1 and systems[0].closed is False
+        assert status.reconnect_attempts == 1
+        assert status.command_available is False
+        assert "waiting for PX4's heartbeat" in (status.degraded_reason or "")
+        assert systems[0].core.calls == 0
+
+        systems[0].reconnect()
+        await _wait_for(lambda: adapter.status().command_available)
+        await adapter.arm()
+        assert systems[0].commands == ["arm"] and len(systems) == 1
         await adapter.stop()
 
     asyncio.run(scenario())
 
 
-def test_px4_adapter_recovers_with_fresh_system_after_bounded_attempt_timeout():
+def test_px4_adapter_bounds_the_server_connection_and_retries():
     async def scenario():
-        stale_system = _NeverConnectSystem()
         healthy_system = _FakeSystem()
-        systems = [stale_system, healthy_system]
+        calls = 0
 
-        def factory(endpoint):
-            return systems.pop(0)
+        async def factory(endpoint):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                await asyncio.Event().wait()  # the gRPC channel never becomes ready
+            return healthy_system
 
         adapter = PersistentPx4CommandAdapter(
             endpoint="udp://test",
             system_factory=factory,
             connection_timeout_seconds=0.03,
             reconnect_backoff_seconds=0.01,
+            heartbeat_timeout_seconds=0.05,
         )
         await adapter.start()
         await _wait_for(lambda: adapter.status().command_available)
-        assert stale_system.closed is True
-        assert healthy_system.commands == []
+        assert calls == 2 and adapter.status().reconnect_attempts == 2
         await adapter.arm()
         assert healthy_system.commands == ["arm"]
+        await adapter.stop()
+
+    asyncio.run(scenario())
+
+
+def test_px4_command_without_a_result_is_bounded():
+    """mavsdk_server delivers a command's result through its callback queue; a
+    result dropped there (queue overflow) must not hold the command forever."""
+
+    async def scenario():
+        system = _FakeSystem()
+
+        async def never_answers():
+            await asyncio.Event().wait()
+
+        system.action.arm = never_answers
+        adapter = PersistentPx4CommandAdapter(
+            endpoint="udp://test",
+            system_factory=lambda endpoint: system,
+            reconnect_backoff_seconds=0.01,
+            call_timeout_seconds=0.05,
+        )
+        await adapter.start()
+        await _wait_for(lambda: adapter.status().command_available)
+        with pytest.raises(TimeoutError) as raised:
+            await adapter.arm()
+        assert "PX4 arm: no result from the PX4 link within 0.1 s" in str(raised.value)
+        assert "check the vehicle state" in str(raised.value)
         await adapter.stop()
 
     asyncio.run(scenario())
