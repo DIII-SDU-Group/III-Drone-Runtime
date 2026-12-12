@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import logging
+from types import SimpleNamespace
 
 from iii_drone_runtime.api import main as main_module
 from iii_drone_runtime.api.log_setup import (
@@ -19,6 +20,8 @@ from iii_drone_runtime.api.log_setup import (
 class _App:
     def __init__(self):
         self.middlewares = []
+        # main() keeps the setup drift for /health here (docs: "Setup drift").
+        self.state = SimpleNamespace()
 
     def middleware(self, kind):
         def register(function):
