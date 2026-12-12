@@ -132,6 +132,10 @@ class DispatchRegistry:
     def start_action(
         self, request: CommandRequest
     ) -> tuple[ActionStartResponse, CommandResultMessage | None]:
+        # Who asked: the daemon requests this command makes name it.
+        from .requesters import note_command
+
+        note_command(getattr(request, "client_label", None), getattr(request, "request_id", None))
         signature = _request_signature(request)
         previous = self._action_results.get(request.request_id)
         if previous is not None:

@@ -190,6 +190,7 @@ from .px4_state import (
     HilSimBatteryChargeRelay,
     RosPx4StateCache,
 )
+from . import requesters
 from .runtime_commands import RuntimeCommandHandlers, daemon_stop_refusal
 from .px4_parameters import Px4ParameterBaseline
 from .px4_reboot import COMMAND_ID as PX4_REBOOT_COMMAND_ID, Px4Reboot
@@ -466,6 +467,9 @@ def create_app(
         sink=runtime_session_logs.append if runtime_session_logs is not None else None
     )
     runtime_system = system_adapter or RuntimeSystemAdapter()
+    # Each daemon request names the HTTP request it serves (requesters).
+    if getattr(runtime_system.daemon_client, "requester_provider", "absent") is None:
+        runtime_system.daemon_client.requester_provider = requesters.for_daemon
     # The daemon's lifecycle operations, step by step, for the GUI (the system
     # domain's lifecycle_operation) and the remote CLI; published below.
     runtime_lifecycle_progress = LifecycleProgressMonitor(getattr(runtime_system, "daemon_client", None))
@@ -1740,6 +1744,8 @@ def create_app(
         version="v2alpha1",
         description="Network-facing runtime/operator API for III-Drone GUI v2 and remote CLI.",
     )
+    # Who asked: each request's requester for its decisions and daemon requests.
+    app.add_middleware(requesters.RequesterMiddleware)
     app.state.runtime_session_logs = runtime_session_logs
     # The once-a-second III lifecycle look (also run by tests) and its parts.
     app.state.observe_iii_lifecycle = observe_iii_lifecycle
@@ -2721,13 +2727,15 @@ def create_app(
                 detail="px4_logs must be a list of at most 16 selectors with kind latest, latest_flown, id or time",
             )
         list_logs = bool(body.get("list"))
+        request_id = f"cli-{uuid.uuid4()}"
+        requesters.note_command("remote-cli", request_id)
         reply = runtime_flight_data.request_px4_download(
             list(flights or []), all_flights=bool(body.get("all")), px4_logs=list(px4_logs or []) or None,
             list_logs=list_logs,
         )
         event_log.record_command_decision(
             command_id="flight_data.px4_list" if list_logs else "flight_data.px4_download",
-            request_id=f"cli-{uuid.uuid4()}",
+            request_id=request_id,
             accepted=bool(reply.get("ok")),
             reason=None if reply.get("ok") else str(reply.get("error")),
             source=EventSource.RUNTIME,
@@ -2768,6 +2776,7 @@ def create_app(
 
         command_id = "px4.parameter_baseline.apply"
         request_id = f"cli-{uuid.uuid4()}"
+        requesters.note_command("remote-cli", request_id)
         event_log.record_command_request(
             command_id=command_id,
             request_id=request_id,
@@ -2839,6 +2848,7 @@ def create_app(
 
         force = bool(body.get("force")) if isinstance(body, dict) else False
         request_id = f"cli-{uuid.uuid4()}"
+        requesters.note_command("remote-cli", request_id)
         event_log.record_command_request(
             command_id=PX4_REBOOT_COMMAND_ID,
             request_id=request_id,
@@ -2935,7 +2945,16 @@ def create_app(
     def runtime_daemon_start(
         session_metadata: SessionMetadata = Depends(require_browser_session),
     ) -> dict:
-        del session_metadata
+        # One line with who asked (docs/flight-data.md "Requests").
+        event_log.record_command_decision(
+            command_id="runtime.daemon.start",
+            request_id=f"daemon-start-{uuid.uuid4()}",
+            accepted=True,
+            reason=None,
+            source=EventSource.RUNTIME,
+            client_label=session_metadata.client_label,
+            mutating=True,
+        )
         return runtime_system.start_daemon().as_dict()
 
     @app.post("/runtime/daemon/restart")
@@ -2949,8 +2968,22 @@ def create_app(
         D1): the daemon's ``lifecycle_check`` decides; ``force`` overrides
         only a vehicle state PX4 has not reported (409 with the refusal).
         """
+        request_id = f"daemon-restart-{uuid.uuid4()}"
+        client_label = session_metadata.client_label
         del session_metadata
-        refusal = daemon_stop_refusal(runtime_system.daemon_client, "daemon_restart", force=force)
+        requesters.note_command(client_label, request_id)
+        # Announced: the daemon logs and records who asked before systemd stops it.
+        refusal = daemon_stop_refusal(runtime_system.daemon_client, "daemon_restart", force=force,
+                                      operation_id=request_id)
+        event_log.record_command_decision(
+            command_id="runtime.daemon.restart",
+            request_id=request_id,
+            accepted=refusal is None,
+            reason=None if refusal is None else str(refusal.get("message")),
+            source=EventSource.RUNTIME,
+            client_label=client_label,
+            mutating=True,
+        )
         if refusal is not None:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=refusal)
         return runtime_system.restart_daemon().as_dict()

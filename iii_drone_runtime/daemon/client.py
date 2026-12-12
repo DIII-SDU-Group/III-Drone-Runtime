@@ -46,7 +46,9 @@ class DaemonCommandRefused(RuntimeError):
 # the client's own operation id, so it can follow the operation before the
 # daemon dequeues it, a title, who asked, and ``hold_open`` for an operation
 # whose client adds its own steps afterwards.
-PROGRESS_FIELDS = ("operation_id", "title", "source", "hold_open")
+# ``requester``: who asked (docs/flight-data.md "Requests"), which the daemon
+# logs and writes into the open flight.
+PROGRESS_FIELDS = ("operation_id", "title", "source", "hold_open", "requester")
 # Lifecycle commands: answered when the operation ends, however long it takes
 # while it makes progress. ``request_timeout_sec`` bounds a stall (no progress
 # event of the daemon for that long), not the operation (a 254 s boot was
@@ -55,6 +57,26 @@ LIFECYCLE_COMMANDS = (
     "boot", "start", "stop", "restart", "shutdown", "service_start", "service_stop", "service_restart",
 )
 PROGRESS_PROBE_TIMEOUT_S = 10.0
+# Requests that change the system or the vehicle: each carries its requester
+# (``iii_drone_contracts.requester``) unless the caller names one. An older
+# daemon ignores the key.
+STATE_CHANGING_COMMANDS = LIFECYCLE_COMMANDS + (
+    "px4_reboot", "flight_data_px4_download", "autoboot", "kill_session", "lifecycle_check",
+    "viz_start", "viz_stop", "record_request",
+)
+
+
+def process_requester(kind: str | None = None, **fields) -> dict | None:
+    """This process as a requester (None when the requester module is not found)."""
+    from . import requester as requester_module
+
+    module = requester_module.load()
+    if module is None:
+        return None
+    try:
+        return module.for_process(kind, **fields)
+    except Exception:  # noqa: BLE001  # silent: attribution never fails a request
+        return None
 
 
 def _progress_fields(progress: dict) -> dict:
@@ -69,7 +91,14 @@ class DaemonClient:
     the local CLI compatibility wrapper.
     """
 
-    def __init__(self):
+    def __init__(self, requester: dict | None = None, requester_provider=None):
+        # Who this client asks for (default: this process, its kind from its
+        # command line and environment); a request may name its own, and
+        # ``requester_provider`` (the Runtime API: the HTTP request being
+        # served) names it per request when it returns one.
+        self._requester = requester
+        self._requester_resolved = requester is not None
+        self.requester_provider = requester_provider
         runtime_dir = Path(os.environ.get("III_SYSTEM_RUNTIME_DIR", Path.cwd() / "runtime")).expanduser()
         runtime_dir.mkdir(parents=True, exist_ok=True)
 
@@ -81,6 +110,26 @@ class DaemonClient:
         ).expanduser()
         self.systemd_service = os.environ.get("III_SYSTEMD_DAEMON_SERVICE", "iii-system-daemon.service")
         self.request_timeout_sec = float(os.environ.get("III_SYSTEM_DAEMON_CLIENT_TIMEOUT_SEC", "240"))
+
+    @property
+    def requester(self) -> dict | None:
+        if not getattr(self, "_requester_resolved", False):
+            self._requester = process_requester()
+            self._requester_resolved = True
+        return self._requester
+
+    @requester.setter
+    def requester(self, value: dict | None) -> None:
+        self._requester, self._requester_resolved = value, True
+
+    def _provided_requester(self) -> dict | None:
+        provider = getattr(self, "requester_provider", None)
+        if provider is None:
+            return None
+        try:
+            return provider()
+        except Exception:  # noqa: BLE001  # silent: attribution never fails a request
+            return None
 
     @staticmethod
     def _systemctl_command(*args: str) -> list[str]:
@@ -132,6 +181,10 @@ class DaemonClient:
         payload = dict(payload)
         daemon_timeout = float(os.environ.get("III_SYSTEM_DAEMON_REQUEST_TIMEOUT_SEC", str(timeout)))
         payload.setdefault("daemon_timeout_sec", max(timeout, daemon_timeout))
+        if payload.get("command") in STATE_CHANGING_COMMANDS and not payload.get("requester"):
+            requester = self._provided_requester() or self.requester
+            if requester:
+                payload["requester"] = requester
         follow = payload.get("command") in LIFECYCLE_COMMANDS
         last_seq = self._progress_seq() if follow else None
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
@@ -286,8 +339,11 @@ class DaemonClient:
         ``daemon_restart`` (run by systemd, so the CLI and the Runtime API ask
         first). Answered at once: ``{"allowed": true, "refusals", "forced"}``;
         a refusal raises ``DaemonCommandRefused`` with the daemon's reply.
+        ``announce=True`` (a daemon stop or restart about to be run) has the
+        daemon log and record who asked, before systemd stops it.
         """
-        request = {"command": "lifecycle_check", "operation": operation, **fields}
+        request = {"command": "lifecycle_check", "operation": operation,
+                   **{key: value for key, value in fields.items() if value is not None}}
         if force:
             request["force"] = True
         return self._request(request, timeout_sec=5.0)
@@ -334,6 +390,7 @@ class DaemonClient:
         *,
         px4_logs: list | None = None,
         list_logs: bool = False,
+        requester: dict | None = None,
     ) -> dict:
         """Ask the daemon to download these flights' PX4 logs still on PX4.
 
@@ -347,12 +404,14 @@ class DaemonClient:
             request["px4_logs"] = list(px4_logs)
         if list_logs:
             request["list"] = True
+        if requester:
+            request["requester"] = requester
         try:
             return {"ok": True, "result": self._request(request, timeout_sec=5.0)}
         except DaemonCommandRefused as exc:
             return {"ok": False, "code": exc.code, "error": str(exc)}
 
-    def px4_reboot(self, *, force: bool = False, check: bool = False) -> dict:
+    def px4_reboot(self, *, force: bool = False, check: bool = False, requester: dict | None = None) -> dict:
         """Ask the daemon to reboot the flight controller (``check``: only its refusals).
 
         Answered at once with the daemon's reply as-is: ``{"ok": true,
@@ -360,6 +419,8 @@ class DaemonClient:
         false, "code", "error", "refusals", ...}``.
         """
         request = {"command": "px4_reboot", "force": bool(force), "check": bool(check)}
+        if requester:
+            request["requester"] = requester
         try:
             return {"ok": True, "result": self._request(request, timeout_sec=5.0)}
         except DaemonCommandRefused as exc:
@@ -371,6 +432,37 @@ class DaemonClient:
         if isinstance(result, dict) and isinstance(result.get("px4_reboot"), dict):
             return result["px4_reboot"]
         return result
+
+    def record_request(
+        self,
+        action: str,
+        *,
+        outcome: str,
+        arguments: dict | None = None,
+        requester: dict | None = None,
+        operation_id: str | None = None,
+        error: str | None = None,
+        timeout_sec: float = 2.0,
+    ) -> dict:
+        """Have the daemon log and record an action that does not pass through it.
+
+        An MCP tool or a CLI command that changes the system or the vehicle
+        directly (a PX4 command, a mission mode, a custom operation goal, a
+        ROS service) names itself here: the daemon logs one line and writes
+        ``system_request`` (``outcome`` ``started``) or
+        ``system_request_result`` (``succeeded``, ``failed``) into the open
+        flight. An older daemon answers "Unknown command".
+        """
+        request: dict = {"command": "record_request", "action": action, "outcome": outcome}
+        if arguments:
+            request["arguments"] = arguments
+        if requester:
+            request["requester"] = requester
+        if operation_id:
+            request["operation_id"] = operation_id
+        if error:
+            request["error"] = error
+        return self._request(request, timeout_sec=timeout_sec)
 
     def list_nodes(self) -> list[str]:
         return self._request({"command": "list_nodes"})["managed_nodes"]

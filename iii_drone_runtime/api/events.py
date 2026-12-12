@@ -98,6 +98,9 @@ class RuntimeEventLog:
         message = f"command {'accepted' if accepted else 'rejected'}: {command_id}"
         if reason:
             message = f"{message} - {reason}"
+        # Who asked (docs/flight-data.md "Requests"): the HTTP request's
+        # requester, None for the runtime's own decisions.
+        requester = _requester(client_label, request_id)
         event = self.append(
             OperatorEvent(
                 event_id=str(uuid.uuid4()),
@@ -111,18 +114,22 @@ class RuntimeEventLog:
                     "client_label": client_label,
                     "accepted": accepted,
                     "reason": reason,
+                    **({"requester": requester} if requester else {}),
                     **dict(details or {}),
                 },
             )
         )
         self._note_request_start(request_id)
         if mutating:
+            # The request id is the system daemon's operation id for a
+            # lifecycle command: this line and the daemon's join on it.
             LOGGER.log(
                 logging.INFO if accepted else logging.WARNING,
-                "%s (request %s, client %s)",
+                "%s (request %s, client %s%s)",
                 message,
                 request_id,
                 client_label or "-",
+                f", by {_describe(requester)}" if requester else "",
                 extra={"command_id": command_id, "request_id": request_id},
             )
         return event
@@ -241,6 +248,26 @@ class RuntimeEventLog:
     def recent(self) -> list[OperatorEvent]:
         with self._mutex:
             return list(self._events)
+
+
+def _requester(client_label: str | None, request_id: str | None) -> dict | None:
+    """The current HTTP request's requester as relayed by the Runtime API (None outside one)."""
+    from . import requesters
+
+    if requesters.current() is None:
+        return None
+    try:
+        return requesters.relayed(client_label, request_id)
+    except Exception:  # noqa: BLE001  # silent: attribution never fails a decision
+        return None
+
+
+def _describe(requester: Mapping[str, Any]) -> str:
+    """The requester without what the line names already (the client label, the request id)."""
+    from . import requesters
+
+    own = {key: value for key, value in requester.items() if key not in ("via", "client", "request_id")}
+    return requesters.describe(own)
 
 
 def _result_summary(result: CommandResultMessage) -> str:

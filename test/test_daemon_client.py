@@ -1,4 +1,5 @@
 import json
+import os
 import socketserver
 import threading
 from types import SimpleNamespace
@@ -27,9 +28,14 @@ def test_daemon_client_request_round_trip(tmp_path, monkeypatch):
     try:
         client = DaemonClient()
         result = client._request({"command": "status"})
+        # A read names no requester.
         assert result["echo"] == {"command": "status", "daemon_timeout_sec": client.request_timeout_sec}
         assert client.ping()
-        assert client.service_start("micro_ros_agent")["echo"] == {
+        echo = client.service_start("micro_ros_agent")["echo"]
+        # A state-changing request names this process as its requester (docs/flight-data.md "Requests").
+        requester = echo.pop("requester")
+        assert requester["pid"] == os.getpid() and requester["kind"] in ("script", "cli", "mcp")
+        assert echo == {
             "command": "service_start",
             "service_id": "micro_ros_agent",
             "daemon_timeout_sec": client.request_timeout_sec,
@@ -194,17 +200,18 @@ def test_a_px4_log_request_names_logs_or_only_lists(tmp_path, monkeypatch):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        client = DaemonClient()
+        client = DaemonClient(requester={"kind": "cli", "pid": 7})
         listed = client.flight_data_px4_download([], list_logs=True)
         assert listed["ok"] is True and listed["result"]["request"]["kind"] == "list"
         refused = client.flight_data_px4_download([], px4_logs=[{"kind": "latest_flown"}])
         assert refused == {"ok": False, "code": "PX4_LOG_ARMING_CHECK_NOT_RUNNING", "error": "boot and start III"}
         client.flight_data_px4_download(["2026-12-02_14-02-10Z"])
+        cli = {"requester": {"kind": "cli", "pid": 7}}
         assert _Px4DownloadHandler.requests == [
-            {"command": "flight_data_px4_download", "flights": [], "all": False, "list": True},
+            {"command": "flight_data_px4_download", "flights": [], "all": False, "list": True, **cli},
             {"command": "flight_data_px4_download", "flights": [], "all": False,
-             "px4_logs": [{"kind": "latest_flown"}]},
-            {"command": "flight_data_px4_download", "flights": ["2026-12-02_14-02-10Z"], "all": False},
+             "px4_logs": [{"kind": "latest_flown"}], **cli},
+            {"command": "flight_data_px4_download", "flights": ["2026-12-02_14-02-10Z"], "all": False, **cli},
         ]
     finally:
         server.shutdown()

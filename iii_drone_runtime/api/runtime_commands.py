@@ -60,7 +60,9 @@ RUNTIME_MUTATING_COMMANDS = {
 PARAMETER_COLD_RESTART_HOLD_TIMEOUT_S = 300.0
 
 
-def daemon_stop_refusal(daemon_client: Any, operation: str, *, force: bool = False) -> dict[str, Any] | None:
+def daemon_stop_refusal(
+    daemon_client: Any, operation: str, *, force: bool = False, operation_id: str | None = None
+) -> dict[str, Any] | None:
     """The daemon's in-flight refusal of its own stop or restart (``lifecycle_check``), or None.
 
     systemd, not the daemon, stops it, so the daemon is asked first. A daemon
@@ -74,7 +76,8 @@ def daemon_stop_refusal(daemon_client: Any, operation: str, *, force: bool = Fal
     if not running:
         return None
     try:
-        daemon_client.lifecycle_check(operation, force=force)
+        # Announced: the daemon logs who asks for its stop and names them when it stops.
+        daemon_client.lifecycle_check(operation, force=force, announce=True, operation_id=operation_id)
     except DaemonCommandRefused as exc:
         return {"message": str(exc), **exc.details()}
     except Exception as exc:
