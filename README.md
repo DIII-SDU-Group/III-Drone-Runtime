@@ -190,8 +190,14 @@ MAVLink endpoint and serves gRPC on `127.0.0.1:50051`
 daemon restarts. The Runtime API (`api/px4_adapter.py`) is one of its clients,
 for flight commands (arm, takeoff, land, Hold), the GUI's telemetry and PX4
 parameters (the baseline check and apply); it never starts a `mavsdk_server`
-of its own. A lost link is retried with a fresh MAVSDK `System` on the same
-server.
+of its own. It follows PX4's heartbeat (`telemetry.armed()`, once per
+heartbeat; 3 s without one is a lost link), never `core.connection_state()`,
+which the server never releases ([flight data: The PX4
+link](../../docs/flight-data.md#the-px4-link)). One MAVSDK `System` lives
+until its gRPC streams end (the server went away); then a fresh one is made
+on the same server. Each MAVSDK call (arm, takeoff, land, hold, reboot, a
+parameter read or write) waits at most 15 s for its result. Its stream timing
+warnings and link losses log under `iii_drone_runtime.px4_link`.
 
 The flight controller reboot (`iii px4 reboot`, `api/px4_reboot.py`) is sent
 by the system daemon through the same link (daemon command `px4_reboot`).
