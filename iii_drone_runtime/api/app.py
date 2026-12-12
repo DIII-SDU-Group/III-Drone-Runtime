@@ -2190,8 +2190,14 @@ def create_app(
         return _identity(runtime_settings)
 
     @app.get("/health")
-    def health() -> dict[str, str]:
-        return {"api": "up"}
+    def health() -> dict:
+        health = {"api": "up"}
+        # Whether this process still runs the setup and code a restart would
+        # give it (main() takes the fingerprint; docs: "Setup drift").
+        setup_drift = getattr(app.state, "setup_drift", None)
+        if callable(setup_drift):
+            health["setup_drift"] = setup_drift()
+        return health
 
     @app.get("/runtime/status")
     def runtime_status(
