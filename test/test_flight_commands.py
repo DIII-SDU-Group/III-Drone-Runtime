@@ -188,6 +188,15 @@ def test_flight_command_gating_matrix_exposes_disabled_reasons():
     ]
     assert preflight_blocked.disabled_reasons(CommandId.PX4_HOLD.value) == []
 
+    # S023 (2026-12-13): PX4's battery status stopped and PX4 refused to arm
+    # for "battery unhealthy"; the refusal names what PX4's flags report.
+    battery_blocked_vehicle = _vehicle(armed=False, in_air=False, arming_checks_passed=False)
+    battery_blocked_vehicle.latest["px4_check_failures"] = ["battery unhealthy (no fresh battery status)"]
+    battery_blocked = _gate(vehicle=battery_blocked_vehicle)
+    assert battery_blocked.disabled_reasons(CommandId.PX4_ARM.value) == [
+        "PX4 arming checks have not passed: PX4 reports battery unhealthy (no fresh battery status)"
+    ]
+
     leftover_custom_operation = _gate(
         vehicle=_vehicle(armed=False, in_air=False, nav_state="custom_operation")
     )

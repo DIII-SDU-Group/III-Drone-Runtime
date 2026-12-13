@@ -134,6 +134,28 @@ airborne as before. PX4's arming checks gate only a start from the ground:
 for an armed or airborne aircraft the "PX4 arming checks" item is advisory
 (an arming hold fails them in flight too, e.g. right after a mode change).
 
+When PX4's arming checks fail, the refusal says what PX4's `FailsafeFlags`
+name (`api/px4_state.py`, `px4_flag_problems`): "PX4 arming checks have not
+passed: PX4 reports battery unhealthy (PX4 has no battery status newer than
+5 s, ...)". Faults (battery unhealthy, a battery warning, invalid attitude or
+angular velocity, the failure detector's motor, ESC, propeller and critical
+failures, geofence, wind and flight-time limits) and missing estimates (local
+altitude, position and velocity, global position, home position) are named
+while the flags are fresh; the vehicle status carries them as
+`latest.px4_check_failures` and the full flags under
+`latest.ros_uxrce.telemetry.failsafe_flags`. The link and mode requirements
+III runs with (no RC, no GCS link, no PX4 mission or offboard signal) are
+never named. Without a named flag the reason stays "PX4 arming checks have not
+passed"; PX4's own text is then in QGroundControl and, as a MAVLink
+`Preflight Fail:` line, in the PX4 link journal. Each change of the faults is
+logged once (logger `iii_drone_runtime.px4_health`): a new fault at WARNING
+("PX4 reports battery unhealthy (... disarmed: PX4 refuses to arm while it
+lasts)"), a low battery warning and a cleared fault at INFO. Missing
+estimates are not logged: they are set after every boot until PX4's estimator
+converges. Before S023 (soak-6b, 2026-12-13) a PX4 battery status that
+stopped was named nowhere in III: the arm was refused for two minutes with
+"PX4 arming checks have not passed" only.
+
 Runtime lifecycle commands are refused in flight by the system daemon, for
 every entry point alike (docs/supervision-and-process-management.md 7.1): on
 `real` and `opti_track` the whole-stack stop and restart, every shutdown and

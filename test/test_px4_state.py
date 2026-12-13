@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import logging
 import sys
 from types import SimpleNamespace
 import types
@@ -12,9 +13,12 @@ from iii_drone_runtime.api.operation_status import CustomOperationStatusCache
 from iii_drone_runtime.api.mission_status import MissionStatusCache
 from iii_drone_runtime.api.px4_adapter import PersistentPx4CommandAdapter, Px4CommandTransportStatus
 from iii_drone_runtime.api.px4_state import (
+    PX4_FAULT_FLAGS,
     FusedPx4StateProvider,
     HilSimBatteryChargeRelay,
     RosPx4StateCache,
+    arming_checks_failed_reason,
+    px4_flag_problems,
 )
 from test_px4_adapter import _FakeSystem
 
@@ -499,3 +503,88 @@ def test_runtime_api_exposes_fused_vehicle_status_and_rejects_dangerous_px4_comm
     assert rejected.json()["accepted"] is False
     assert rejected.json()["rejection"]["code"] == "degraded_state"
     assert hold.json()["accepted"] is True
+
+
+class _PX4FailsafeFlags(SimpleNamespace):
+    """A FailsafeFlags message as rclpy builds it: fields by name, plus rosidl's `_check_fields` slot."""
+
+    FIELDS = (
+        "timestamp", "mode_req_other", "attitude_invalid", "local_position_invalid", "global_position_invalid",
+        "home_position_invalid", "manual_control_signal_lost", "gcs_connection_lost", "battery_warning",
+        "battery_unhealthy", "fd_motor_failure",
+    )
+
+    def __init__(self, **overrides):
+        values = {name: False for name in self.FIELDS}
+        values.update(timestamp=123, mode_req_other=0, battery_warning=0, manual_control_signal_lost=True)
+        values.update(overrides)
+        super().__init__(_check_fields=True, **values)
+
+    @classmethod
+    def get_fields_and_field_types(cls):
+        return {name: "boolean" for name in cls.FIELDS}
+
+
+_BATTERY_UNHEALTHY = PX4_FAULT_FLAGS["battery_unhealthy"]
+
+
+def test_px4_fault_flags_name_why_px4_refuses_to_arm():
+    """S023 (2026-12-13): PX4's battery status stopped, PX4 set battery_unhealthy and refused to
+    arm; the fused state names it beside the arming-check result, and leaves out the link and
+    mode requirements a healthy SIM aircraft has set (no RC, no GCS)."""
+    cache = _ros_cache(armed=False, in_air=False)
+    cache.handle_failsafe_flags_message(_PX4FailsafeFlags(battery_unhealthy=True, home_position_invalid=True))
+    provider = FusedPx4StateProvider(command_adapter=_FakeCommandAdapter(_command_status()), ros_state=cache)
+
+    state = provider.state()
+
+    assert state.latest["px4_check_failures"] == [_BATTERY_UNHEALTHY, "no home position"]
+    flags = state.latest["ros_uxrce"]["telemetry"]["failsafe_flags"]
+    assert flags["battery_unhealthy"] is True
+    assert flags["battery_warning"] == 0
+    assert "check_fields" not in flags and "mode_req_other" not in flags and "timestamp" not in flags
+    assert arming_checks_failed_reason(state) == (
+        f"PX4 arming checks have not passed: PX4 reports {_BATTERY_UNHEALTHY}; no home position"
+    )
+    assert state.home_position_valid is False
+
+
+def test_px4_battery_warning_levels_are_named():
+    faults, validity = px4_flag_problems({"battery_warning": 2, "fd_motor_failure": True})
+    assert faults == ["motor failure detected", "battery critical"]
+    assert validity == []
+    assert px4_flag_problems({"battery_warning": 0, "manual_control_signal_lost": True}) == ([], [])
+
+
+def test_stale_px4_flags_name_nothing():
+    cache = _ros_cache(armed=False, in_air=False)
+    cache.handle_failsafe_flags_message(_PX4FailsafeFlags(battery_unhealthy=True))
+    cache._telemetry_at["failsafe_flags"] = datetime.now(timezone.utc) - timedelta(seconds=10)
+    provider = FusedPx4StateProvider(command_adapter=_FakeCommandAdapter(_command_status()), ros_state=cache)
+
+    state = provider.state()
+
+    assert state.latest["px4_check_failures"] == []
+    assert arming_checks_failed_reason(state) == "PX4 arming checks have not passed"
+
+
+def test_px4_faults_are_logged_once_per_change(caplog, monkeypatch):
+    # ROS's launch logger class (launch_testing plugin) does not propagate.
+    monkeypatch.setattr(logging.getLogger("iii_drone_runtime.px4_health"), "propagate", True)
+    cache = _ros_cache(armed=False, in_air=False)
+    with caplog.at_level(logging.INFO, logger="iii_drone_runtime.px4_health"):
+        cache.handle_failsafe_flags_message(_PX4FailsafeFlags(local_position_invalid=True))
+        for _ in range(3):
+            cache.handle_failsafe_flags_message(_PX4FailsafeFlags(battery_unhealthy=True))
+        cache.handle_failsafe_flags_message(_PX4FailsafeFlags())
+        cache.handle_failsafe_flags_message(_PX4FailsafeFlags(battery_warning=1))
+        cache.handle_failsafe_flags_message(_PX4FailsafeFlags(battery_warning=2))
+
+    records = [(record.levelname, record.getMessage()) for record in caplog.records]
+    assert records == [
+        ("WARNING", f"PX4 reports {_BATTERY_UNHEALTHY} (disarmed: PX4 refuses to arm while it lasts)"),
+        ("INFO", f"PX4 no longer reports {_BATTERY_UNHEALTHY} (still reported: none)"),
+        ("INFO", "PX4 reports battery low (disarmed)"),
+        ("WARNING", "PX4 reports battery critical (disarmed: PX4 refuses to arm while it lasts)"),
+        ("INFO", "PX4 no longer reports battery low (still reported: battery critical)"),
+    ]
