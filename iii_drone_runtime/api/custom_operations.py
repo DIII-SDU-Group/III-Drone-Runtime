@@ -12,6 +12,8 @@ import threading
 import uuid
 from typing import Any, Protocol
 
+from iii_drone_contracts import CustomOperationResult, ManeuverReasonCode
+
 from ..ros_services import ONBOARD_SERVICE_RESPONSE_TIMEOUT_SECONDS, runtime_reentrant_callback_group
 
 
@@ -239,14 +241,18 @@ class RosCustomOperationTransport:
                 status = int(getattr(wrapped, "status", 0))
                 cancelled = status == GoalStatus.STATUS_CANCELED
                 success = status == GoalStatus.STATUS_SUCCEEDED and bool(getattr(result, "success", True))
-                payload = {
-                    "success": success,
-                    "cancelled": cancelled,
-                    "status": "cancelled" if cancelled else status,
-                    "error": str(getattr(result, "error", "")),
-                }
+                # The stable reason code (error_code) goes with the message: clients decide on it.
+                payload = CustomOperationResult(
+                    success=success,
+                    cancelled=cancelled,
+                    status="cancelled" if cancelled else status,
+                    error=str(getattr(result, "error", "")),
+                    error_code="" if success else str(getattr(result, "error_code", "") or ""),
+                    goal_refused=not success and bool(getattr(result, "goal_refused", False)),
+                ).model_dump()
             except Exception as exc:
-                payload = {"success": False, "error": f"failed to receive {operation} result: {exc}"}
+                payload = {"success": False, "error": f"failed to receive {operation} result: {exc}",
+                           "error_code": ManeuverReasonCode.MANEUVER_FAILED.value}
             try:
                 result_callback(payload)
             except Exception:  # silent: a status read never fails; the fallback stands in
@@ -369,7 +375,8 @@ class NonblockingCustomOperationClient:
                 result_callback=result_callback,
             )
         except Exception as exc:
-            self.record_result(operation_id, {"success": False, "error": str(exc)})
+            self.record_result(operation_id, {"success": False, "error": str(exc),
+                                              "error_code": ManeuverReasonCode.MANEUVER_FAILED.value})
             return self.status(operation_id)
 
         with self._lock:
@@ -428,7 +435,8 @@ class NonblockingCustomOperationClient:
             goal = active.transport_goal
             operation_id = active.operation_id
         cancelled = bool(goal.cancel()) if goal is not None and hasattr(goal, "cancel") else False
-        self.record_result(operation_id, {"success": False, "cancelled": cancelled, "status": "cancelled"})
+        self.record_result(operation_id, {"success": False, "cancelled": cancelled, "status": "cancelled",
+                                          "error_code": ManeuverReasonCode.CANCELLED.value})
         return self.status(operation_id)
 
     def record_feedback(self, operation_id: str, feedback: dict[str, Any]) -> None:
@@ -460,8 +468,9 @@ class NonblockingCustomOperationClient:
             LOGGER.info("Custom operation %s succeeded after %.1f s (operation %s, request %s)",
                         snapshot.operation, seconds, operation_id, snapshot.request_id)
         else:
-            LOGGER.warning("Custom operation %s %s after %.1f s (operation %s, request %s): %s",
+            LOGGER.warning("Custom operation %s %s after %.1f s (operation %s, request %s) [reason_code=%s]: %s",
                            snapshot.operation, snapshot.status, seconds, operation_id, snapshot.request_id,
+                           str(result.get("error_code") or "none"),
                            str(result.get("error") or "no error given"))
         self._emit(snapshot, "result", {"result": result})
 
