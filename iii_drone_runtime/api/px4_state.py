@@ -62,6 +62,8 @@ PX4_BATTERY_WARNINGS: dict[int, str] = {
     4: "battery failed",
 }
 PX4_BATTERY_WARNING_CRITICAL = 2
+# PX4 flags a battery whose status is older than this unhealthy (batteryCheck.cpp).
+PX4_BATTERY_STATUS_TIMEOUT_S = 5.0
 
 
 def px4_flag_problems(flags: dict[str, Any]) -> tuple[list[str], list[str]]:
@@ -258,6 +260,8 @@ class RosPx4StateCache:
         self._telemetry_at: dict[str, datetime] = {}
         # The PX4 faults last logged (edge-triggered: each change once).
         self._logged_px4_faults: tuple[str, ...] = ()
+        # PX4's battery status stopped while its vehicle status runs on (logged once, and its return).
+        self._battery_status_stopped = False
 
     def subscribe(self, node: Any) -> list[Any]:
         try:
@@ -469,6 +473,44 @@ class RosPx4StateCache:
             },
         )
 
+    def check_battery_status_stream(self, now: datetime | None = None) -> None:
+        """Log once when PX4's battery status stops while PX4's vehicle status runs on, and once when it is back.
+
+        S023 (2026-12-13): PX4 SITL's battery simulator stopped at an arm; PX4's
+        battery_unhealthy followed 5 s later, and nothing in III said the
+        battery status had stopped. A PX4 whose battery publisher is gone
+        altogether reports no battery at all and arms: only this line says so.
+        Both stopping together (the DDS agent stops after a flight) is not logged.
+        """
+        now = now or _utc_now()
+        with self._lock:
+            battery_at = self._telemetry_at.get("battery")
+            status_at = self._last_vehicle_status_at
+            if battery_at is None or status_at is None:
+                return
+            battery_age = (now - battery_at).total_seconds()
+            status_fresh = (now - status_at).total_seconds() <= self.stale_after_seconds
+            stopped = status_fresh and battery_age > PX4_BATTERY_STATUS_TIMEOUT_S
+            back = battery_age <= self.stale_after_seconds
+            if stopped and not self._battery_status_stopped:
+                self._battery_status_stopped = True
+                armed = self._armed
+            elif back and self._battery_status_stopped:
+                self._battery_status_stopped = False
+            else:
+                return
+        if stopped:
+            LOGGER.warning(
+                "PX4's battery status stopped: none for %.1f s (last at %s) while PX4's vehicle status runs on "
+                "(%s); PX4 flags its battery unhealthy after %.0f s without one and then refuses to arm",
+                battery_age,
+                battery_at.isoformat(),
+                "armed" if armed else "disarmed" if armed is False else "arming state unknown",
+                PX4_BATTERY_STATUS_TIMEOUT_S,
+            )
+        else:
+            LOGGER.info("PX4's battery status is back (last at %s)", battery_at.isoformat())
+
     def status(self) -> RosPx4BridgeStatus:
         with self._lock:
             last_vehicle_status_at = self._last_vehicle_status_at
@@ -529,6 +571,7 @@ class FusedPx4StateProvider:
 
     def state(self) -> VehicleDomainState:
         command = self.command_adapter.status()
+        self.ros_state.check_battery_status_stream()
         ros = self._with_registered_mode_label(self.ros_state.status())
         # PX4's DDS topics win while they are fresh; once they stop (the DDS
         # agent is stopped after every flight) the PX4 link's current values

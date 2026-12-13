@@ -152,7 +152,13 @@ logged once (logger `iii_drone_runtime.px4_health`): a new fault at WARNING
 ("PX4 reports battery unhealthy (... disarmed: PX4 refuses to arm while it
 lasts)"), a low battery warning and a cleared fault at INFO. Missing
 estimates are not logged: they are set after every boot until PX4's estimator
-converges. Before S023 (soak-6b, 2026-12-13) a PX4 battery status that
+converges. The same logger says once when PX4's battery status
+(`/fmu/out/battery_status`) stops for more than 5 s while PX4's vehicle status
+runs on (WARNING, "PX4's battery status stopped: none for 6.0 s ..."), and once
+when it is back (INFO): PX4 flags the battery unhealthy 5 s after its last
+battery status, and a PX4 whose battery publisher has gone altogether reports
+no battery and no fault. Both topics ending together (the DDS agent stops
+after a flight) is not logged. Before S023 (soak-6b, 2026-12-13) a PX4 battery status that
 stopped was named nowhere in III: the arm was refused for two minutes with
 "PX4 arming checks have not passed" only.
 
