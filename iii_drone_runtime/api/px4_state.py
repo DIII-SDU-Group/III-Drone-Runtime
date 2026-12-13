@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+import logging
 import threading
 from typing import Any
 
@@ -15,8 +16,83 @@ from .external_vision import ExternalVisionMonitor
 from .px4_adapter import PersistentPx4CommandAdapter, Px4CommandTransportStatus
 
 
+LOGGER = logging.getLogger("iii_drone_runtime.px4_health")
+
+
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+# PX4 FailsafeFlags that name a fault: PX4's health checks set them, a set one
+# fails PX4's arming checks on the ground, and in flight PX4 warns or acts per
+# its failsafe parameters. Logged on each change (S023, 2026-12-13: PX4's
+# battery status stopped, PX4 refused to arm for "battery unhealthy", and III
+# said only "PX4 arming checks have not passed").
+PX4_FAULT_FLAGS: dict[str, str] = {
+    "battery_unhealthy": (
+        "battery unhealthy (PX4 has no battery status newer than 5 s, a battery reports a fault, "
+        "or a required battery is missing)"
+    ),
+    "battery_low_remaining_time": "battery flight time remaining is low",
+    "attitude_invalid": "attitude estimate invalid",
+    "angular_velocity_invalid": "angular velocity invalid",
+    "fd_critical_failure": "failure detector: critical failure (attitude or altitude limit exceeded)",
+    "fd_esc_arming_failure": "an ESC failed to arm",
+    "fd_imbalanced_prop": "imbalanced propeller detected",
+    "fd_motor_failure": "motor failure detected",
+    "geofence_breached": "geofence breached",
+    "wind_limit_exceeded": "wind limit exceeded",
+    "flight_time_limit_exceeded": "maximum flight time exceeded",
+}
+# Missing estimates: they fail PX4's arming checks for a mode that needs them,
+# and they are set for a while after every boot, so they are named in the
+# arming reason but not logged.
+PX4_VALIDITY_FLAGS: dict[str, str] = {
+    "local_altitude_invalid": "local altitude invalid",
+    "local_position_invalid": "local position invalid",
+    "local_velocity_invalid": "local velocity invalid",
+    "global_position_invalid": "global position invalid",
+    "home_position_invalid": "no home position",
+}
+# BatteryStatus.warning (FailsafeFlags.battery_warning).
+PX4_BATTERY_WARNINGS: dict[int, str] = {
+    1: "battery low",
+    2: "battery critical",
+    3: "battery emergency",
+    4: "battery failed",
+}
+PX4_BATTERY_WARNING_CRITICAL = 2
+
+
+def px4_flag_problems(flags: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """PX4's FailsafeFlags as (faults, missing estimates), each in plain words.
+
+    The link and mode requirements III runs with (no RC on SIM, no GCS link,
+    no PX4 mission or offboard signal) are left out: they are set on a healthy
+    aircraft and do not explain a refused arm.
+    """
+    faults = [text for name, text in PX4_FAULT_FLAGS.items() if flags.get(name) is True]
+    warning = flags.get("battery_warning")
+    if isinstance(warning, int) and not isinstance(warning, bool) and warning > 0:
+        faults.append(PX4_BATTERY_WARNINGS.get(warning, f"battery warning {warning}"))
+    validity = [text for name, text in PX4_VALIDITY_FLAGS.items() if flags.get(name) is True]
+    return faults, validity
+
+
+def px4_check_failures_text(vehicle: Any) -> str | None:
+    """'PX4 reports <fault>; <fault>' from the fused state's fresh FailsafeFlags, or None.
+
+    `vehicle` is the fused VehicleDomainState (`latest["px4_check_failures"]`).
+    """
+    latest = getattr(vehicle, "latest", None)
+    failures = latest.get("px4_check_failures") if isinstance(latest, dict) else None
+    return "PX4 reports " + "; ".join(failures) if failures else None
+
+
+def arming_checks_failed_reason(vehicle: Any) -> str:
+    """The refusal reason when PX4's arming checks fail, with what PX4's fresh flags name."""
+    named = px4_check_failures_text(vehicle)
+    return f"PX4 arming checks have not passed: {named}" if named else "PX4 arming checks have not passed"
 
 
 def _normalise_nav_state(value: str | None) -> str | None:
@@ -180,6 +256,8 @@ class RosPx4StateCache:
         self._raw: dict[str, Any] = {}
         self._telemetry: dict[str, Any] = {}
         self._telemetry_at: dict[str, datetime] = {}
+        # The PX4 faults last logged (edge-triggered: each change once).
+        self._logged_px4_faults: tuple[str, ...] = ()
 
     def subscribe(self, node: Any) -> list[Any]:
         try:
@@ -322,18 +400,55 @@ class RosPx4StateCache:
         )
 
     def handle_failsafe_flags_message(self, message: Any) -> None:
-        fields = [
-            name
-            for name in getattr(message, "__slots__", [])
-            if name.startswith("_") and (name.endswith("_invalid") or "failure" in name or "lost" in name)
-        ]
-        flags = {name.lstrip("_"): bool(getattr(message, name)) for name in fields}
-        values: dict[str, Any] = {"failsafe_flags": flags}
+        flags = {
+            name: _flag_value(value)
+            for name, value in _message_field_values(message).items()
+            if not name.startswith("mode_req_") and name != "timestamp"
+        }
+        faults, validity = px4_flag_problems(flags)
+        values: dict[str, Any] = {"failsafe_flags": flags, "px4_check_failures": faults + validity}
         if "home_position_invalid" in flags:
             # HomePosition is event-driven and is not replayed to a Runtime that starts later.
             # FailsafeFlags is continuous and carries PX4's authoritative current validity.
             values["home_position_valid"] = not flags["home_position_invalid"]
         self._record("failsafe_flags", values)
+        self._log_px4_faults(faults, flags.get("battery_warning"))
+
+    def _log_px4_faults(self, faults: list[str], battery_warning: Any) -> None:
+        """Each change of PX4's fault flags once: a new fault at WARN, a cleared one at INFO.
+
+        A low battery warning is logged at INFO (it is the normal end of a
+        flight); critical and worse at WARN.
+        """
+        current = tuple(faults)
+        with self._lock:
+            previous = self._logged_px4_faults
+            if current == previous:
+                return
+            self._logged_px4_faults = current
+            armed = self._armed
+        added = [fault for fault in current if fault not in previous]
+        cleared = [fault for fault in previous if fault not in current]
+        warning = battery_warning if isinstance(battery_warning, int) else 0
+        # A low battery alone neither refuses arming (unless COM_ARM_BAT_MIN
+        # says so) nor is a fault: the normal end of a flight.
+        only_low_battery = added == [PX4_BATTERY_WARNINGS[1]] and warning < PX4_BATTERY_WARNING_CRITICAL
+        if armed is True:
+            consequence = "armed: PX4 warns or acts per its failsafe parameters"
+        elif armed is False:
+            consequence = "disarmed" if only_low_battery else "disarmed: PX4 refuses to arm while it lasts"
+        else:
+            consequence = "arming state unknown"
+        if added:
+            LOGGER.log(
+                logging.INFO if only_low_battery else logging.WARNING,
+                "PX4 reports %s (%s)",
+                "; ".join(added),
+                consequence,
+            )
+        if cleared:
+            remaining = "; ".join(current) if current else "none"
+            LOGGER.info("PX4 no longer reports %s (still reported: %s)", "; ".join(cleared), remaining)
 
     def handle_manual_control_message(self, message: Any) -> None:
         valid = _optional_bool(message, "valid")
@@ -460,6 +575,10 @@ class FusedPx4StateProvider:
         }
         if values["arming_checks_passed"] is None:
             values["arming_checks_passed"] = command.arming_checks_passed
+        # What PX4's FailsafeFlags name, while they are fresh: the reason
+        # beside "PX4 arming checks have not passed".
+        flags_at = _parse_timestamp(telemetry.get("source_timestamps", {}).get("failsafe_flags"))
+        check_failures = list(telemetry.get("px4_check_failures") or []) if fresh(flags_at) else []
         telemetry_fields = _field_evidence(
             values=values,
             telemetry=telemetry,
@@ -480,6 +599,7 @@ class FusedPx4StateProvider:
                 "ros_uxrce": ros.as_dict(),
                 "disagreements": disagreements,
                 "dangerous_commands_allowed": len(degraded_reasons) == 0,
+                "px4_check_failures": check_failures,
             },
             telemetry_fields=telemetry_fields,
             armed=values["armed"],
@@ -665,6 +785,28 @@ def _latest_timestamp(*values: datetime | None) -> datetime | None:
     if not present:
         return None
     return max(present)
+
+
+def _message_field_values(message: Any) -> dict[str, Any]:
+    """A ROS message's fields by name (its slots carry rosidl internals too, e.g. `_check_fields`)."""
+    field_types = getattr(message, "get_fields_and_field_types", None)
+    if callable(field_types):
+        return {name: getattr(message, name) for name in field_types()}
+    return {
+        name.lstrip("_"): getattr(message, name)
+        for name in getattr(message, "__slots__", [])
+        if name.startswith("_") and name != "_check_fields"
+    }
+
+
+def _flag_value(value: Any) -> Any:
+    """A FailsafeFlags field as recorded: booleans as bool, levels (battery_warning) as int."""
+    if isinstance(value, bool):
+        return value
+    try:
+        return int(value)
+    except (TypeError, ValueError):  # silent: not a number; recorded as it is
+        return value
 
 
 def _optional_int(message: Any, field_name: str) -> int | None:

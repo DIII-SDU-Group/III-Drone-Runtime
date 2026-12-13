@@ -186,6 +186,8 @@ from .px4_adapter import (
 )
 from .px4_state import (
     FusedPx4StateProvider,
+    arming_checks_failed_reason,
+    px4_check_failures_text,
     HilPx4BatteryStatusRelay,
     HilSimBatteryChargeRelay,
     RosPx4StateCache,
@@ -982,6 +984,9 @@ def create_app(
                 label="PX4 arming checks",
                 passed=field_ready("arming_checks_passed"),
                 source="PX4 VehicleStatus",
+                detail=(
+                    None if field_ready("arming_checks_passed") else px4_check_failures_text(vehicle)
+                ),
             ),
             InspectionPreflightItem(
                 key="manual_link",
@@ -1195,7 +1200,7 @@ def create_app(
                 ),
                 (
                     _telemetry_field_ready(vehicle, "arming_checks_passed"),
-                    "PX4 arming checks have not passed",
+                    arming_checks_failed_reason(vehicle),
                 ),
             )
             if not ready

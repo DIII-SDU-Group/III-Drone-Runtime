@@ -25,6 +25,7 @@ from iii_drone_contracts import (
 
 from .dispatch import DispatchRegistry
 from .events import RuntimeEventLog
+from .px4_state import arming_checks_failed_reason
 from ..ros_sampling import create_batched_subscription
 
 
@@ -439,7 +440,7 @@ class FlightCommandGate:
         vehicle = self.vehicle_state_provider.state()
         reasons = []
         if vehicle.arming_checks_passed is not True:
-            reasons.append("PX4 arming checks have not passed")
+            reasons.append(arming_checks_failed_reason(vehicle))
         reasons.extend(self.arming_hold_reasons().values())
         if self.other_arming_holds_provider is not None:
             try:
