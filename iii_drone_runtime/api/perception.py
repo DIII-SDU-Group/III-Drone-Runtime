@@ -287,6 +287,9 @@ class PerceptionStatusCache:
         self._stored_overview_degraded_reason: str | None = None
         self._stored_powerline_typed_received = False
         self._live_powerline_line_count: int | None = None
+        # Each newest live line's frame (SingleLine.header.frame_id; the PL
+        # mapper publishes in the drone frame), for the capture refusal.
+        self._live_line_frames: list[str] = []
         self._last_perception_update_at: datetime | None = None
         self._last_powerline_update_at: datetime | None = None
         self._last_stored_overview_update_at: datetime | None = None
@@ -403,7 +406,11 @@ class PerceptionStatusCache:
         now = _utc_now()
         self._live_powerline_estimate = powerline_estimate_label(message)
         self._last_live_measurement_at = _ros_stamp_to_datetime(getattr(message, "last_measurement_stamp", None))
-        self._live_powerline_line_count = len(list(getattr(message, "lines", [])))
+        lines = list(getattr(message, "lines", []))
+        self._live_powerline_line_count = len(lines)
+        self._live_line_frames = [
+            str(getattr(getattr(line, "header", None), "frame_id", "") or "") for line in lines
+        ]
         self._last_live_powerline_sample_at = now
         self._last_powerline_update_at = now
         self._live_powerline_publisher_available = True
@@ -444,8 +451,12 @@ class PerceptionStatusCache:
         elif (current - self._last_live_powerline_sample_at).total_seconds() > self.overview_stale_after:
             reasons.append("live powerline sample is stale")
         if (self._live_powerline_line_count or 0) < self.minimum_capture_line_count:
+            # Which lines the mapper had (W7 5.7d, N90: "at least 4 ... are
+            # required" alone did not say whether the mapper saw too little or
+            # the aircraft was not where the conductors are in view).
             reasons.append(
-                f"at least {self.minimum_capture_line_count} live powerline lines are required"
+                f"at least {self.minimum_capture_line_count} live powerline lines are required; "
+                f"{self.live_lines_summary()}"
             )
         if self._live_powerline_estimate in HELD_POWERLINE_ESTIMATES:
             reasons.append(f"live powerline lines are {self._live_powerline_estimate}, not measured")
@@ -457,6 +468,33 @@ class PerceptionStatusCache:
         elif (current - self._last_perception_update_at).total_seconds() > self.overview_stale_after:
             reasons.append("perception health state is stale")
         return reasons
+
+    def live_lines_summary(self, *, limit: int = 8) -> str:
+        """The PL mapper's newest live lines as a refusal names them.
+
+        Count, estimate and each line's id and position in its own frame (the
+        PL mapper's lines are in the drone frame: x forward, z up from the
+        aircraft), plus whether the radar has it in view, e.g. "the PL mapper
+        has 1 live line (measured): id 1 at [-5.71, -1.50, 6.32] m (drone
+        frame, in view)".
+        """
+        count = self._live_powerline_line_count
+        if count is None:
+            return "the PL mapper has published no live lines"
+        estimate = self._live_powerline_estimate
+        if count == 0:
+            return f"the PL mapper has no live lines ({estimate})"
+        described = []
+        for index, line in enumerate(self._live_geometry.lines[:limit]):
+            frame = self._live_line_frames[index] if index < len(self._live_line_frames) else ""
+            position = line.position
+            described.append(
+                f"id {line.id} at [{position.x:.2f}, {position.y:.2f}, {position.z:.2f}] m "
+                f"({(frame or 'unknown') + ' frame'}, {'in view' if line.in_field_of_view else 'out of view'})"
+            )
+        more = f"; {count - len(described)} more" if count > len(described) else ""
+        noun = "line" if count == 1 else "lines"
+        return f"the PL mapper has {count} live {noun} ({estimate}): " + "; ".join(described) + more
 
     def perception_state(self, *, permission: OperationalPermission | None = None) -> PerceptionDomainState:
         latest = {
@@ -568,6 +606,7 @@ class PerceptionCommandHandlers:
         pylon_service: PylonOverviewServiceAdapter,
         event_log: RuntimeEventLog,
         flight_id_provider: Callable[[], str | None] | None = None,
+        vehicle_position_provider: Callable[[], str] | None = None,
     ):
         self.status_cache = status_cache
         self.permission_gate = permission_gate
@@ -577,6 +616,9 @@ class PerceptionCommandHandlers:
         self.event_log = event_log
         # The system daemon's open flight, recorded with each capture.
         self.flight_id_provider = flight_id_provider
+        # Where the aircraft is, for a refused powerline overview store: the
+        # refusal (journal, GUI) says where it was and which lines it saw.
+        self.vehicle_position_provider = vehicle_position_provider
 
     def register(self, registry: DispatchRegistry) -> None:
         for command_id in PL_MAPPER_COMMANDS:
@@ -615,7 +657,11 @@ class PerceptionCommandHandlers:
             if request.command_id == CommandId.POWERLINE_OVERVIEW_UPDATE.value:
                 readiness_rejections = self.status_cache.powerline_capture_rejections()
                 if readiness_rejections:
-                    return self._reject(request, "; ".join(readiness_rejections), ErrorCode.DEGRADED_STATE)
+                    return self._reject(
+                        request,
+                        "; ".join([*readiness_rejections, self._vehicle_position()]),
+                        ErrorCode.DEGRADED_STATE,
+                    )
             if request.command_id in PL_MAPPER_COMMANDS:
                 result = self.pl_mapper_service.command(
                     PL_MAPPER_COMMANDS[request.command_id],
@@ -645,11 +691,10 @@ class PerceptionCommandHandlers:
         except Exception as exc:
             return self._reject(request, str(exc), ErrorCode.HANDLER_UNAVAILABLE)
         if not result.get("success", False):
-            response = self._reject(
-                request,
-                str(result.get("message") or "perception provider rejected the command"),
-                ErrorCode.DEGRADED_STATE,
-            )
+            reason = str(result.get("message") or "perception provider rejected the command")
+            if request.command_id == CommandId.POWERLINE_OVERVIEW_UPDATE.value:
+                reason = f"{reason}; {self.status_cache.live_lines_summary()}; {self._vehicle_position()}"
+            response = self._reject(request, reason, ErrorCode.DEGRADED_STATE)
             return response.model_copy(
                 update={
                     "result": {
@@ -670,6 +715,14 @@ class PerceptionCommandHandlers:
                 "powerline": self.status_cache.powerline_state(permission=permission).model_dump(mode="json"),
             },
         )
+
+    def _vehicle_position(self) -> str:
+        if self.vehicle_position_provider is None:
+            return "the vehicle position is not available to the Runtime API"
+        try:
+            return str(self.vehicle_position_provider())
+        except Exception as exc:  # silent: a refusal is still sent; it names the failed read
+            return f"the vehicle position could not be read ({type(exc).__name__}: {exc})"
 
     def _flight_id(self) -> str:
         if self.flight_id_provider is None:
@@ -715,6 +768,7 @@ def register_perception_command_handlers(
     pylon_service: PylonOverviewServiceAdapter,
     event_log: RuntimeEventLog,
     flight_id_provider: Callable[[], str | None] | None = None,
+    vehicle_position_provider: Callable[[], str] | None = None,
 ) -> PerceptionCommandHandlers:
     handlers = PerceptionCommandHandlers(
         status_cache=status_cache,
@@ -724,6 +778,7 @@ def register_perception_command_handlers(
         pylon_service=pylon_service,
         event_log=event_log,
         flight_id_provider=flight_id_provider,
+        vehicle_position_provider=vehicle_position_provider,
     )
     handlers.register(registry)
     return handlers

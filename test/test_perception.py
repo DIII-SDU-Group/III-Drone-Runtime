@@ -10,6 +10,7 @@ from iii_drone_runtime.api.app import RuntimeApiSettings, create_app
 from iii_drone_runtime.api.mission_status import MissionStatusCache
 from iii_drone_runtime.api.operation_status import CustomOperationStatusCache
 from iii_drone_runtime.api.perception import PerceptionStatusCache, RosPowerlineOverviewServiceAdapter
+from iii_drone_runtime.api.map_state import RuntimeMapAggregator
 
 from flight_data_fakes import FLIGHT_ID, flight_data_monitor
 
@@ -198,7 +199,7 @@ def _perception_status():
     return cache
 
 
-def _client(*, mission_active=False, operation_active=False, perception_status=None, pl_service=None, overview_service=None, pylon_service=None, px4_state_provider=None, flight_data=None):
+def _client(*, mission_active=False, operation_active=False, perception_status=None, pl_service=None, overview_service=None, pylon_service=None, px4_state_provider=None, flight_data=None, map_aggregator=None):
     return TestClient(
         create_app(
             settings=RuntimeApiSettings(
@@ -213,6 +214,7 @@ def _client(*, mission_active=False, operation_active=False, perception_status=N
             pylon_overview_service=pylon_service or _FakePylonService(),
             px4_state_provider=px4_state_provider,
             flight_data_monitor=flight_data or flight_data_monitor(),
+            map_aggregator=map_aggregator,
         )
     )
 
@@ -782,3 +784,123 @@ def test_held_live_lines_are_not_a_current_detection():
     cache.handle_live_powerline(SimpleNamespace(lines=[object()] * 4))
     assert cache.powerline_state().live_perception_status == "available"
     assert cache.powerline_state().latest["live_powerline_estimate"] == "unspecified"
+
+
+# W7 5.7d (N90, 2026-12-13): the overview store was refused with "at least 4
+# live powerline lines are required" and nothing else; whether the mapper saw
+# too little or the aircraft was not under the conductors (it was 7 m away, at
+# its take-off spot) took the SIM bag to find out. The refusal now names the
+# mapper's lines and where the aircraft was, in the journal and the GUI.
+
+def _single_line(line_id, x, y, z, *, frame_id="drone", in_view=True):
+    return SimpleNamespace(
+        id=line_id,
+        header=SimpleNamespace(frame_id=frame_id),
+        pose=SimpleNamespace(position=SimpleNamespace(x=x, y=y, z=z)),
+        projected_position=SimpleNamespace(x=x, y=y, z=z),
+        in_field_of_view=in_view,
+    )
+
+
+def _aircraft_at(x, y, z, yaw_quaternion_z=0.0, yaw_quaternion_w=1.0):
+    aggregator = RuntimeMapAggregator()
+    aggregator.handle_combined_drone_awareness(
+        SimpleNamespace(
+            state=SimpleNamespace(
+                pose=SimpleNamespace(
+                    position=SimpleNamespace(x=x, y=y, z=z),
+                    orientation=SimpleNamespace(w=yaw_quaternion_w, x=0.0, y=0.0, z=yaw_quaternion_z),
+                )
+            ),
+            has_target=False,
+            target_position_known=False,
+            target=SimpleNamespace(),
+        )
+    )
+    return aggregator
+
+
+def test_line_count_refusal_names_the_mappers_lines_and_where_the_aircraft_was():
+    status = _perception_status()
+    status.handle_live_powerline(
+        SimpleNamespace(lines=[_single_line(1, -5.71, -1.5, 6.32)], estimate=1)
+    )
+    overview_service = _FakeOverviewService()
+    # yaw -0.47 rad: quaternion z = sin(-0.235), w = cos(-0.235)
+    client = _client(
+        perception_status=status,
+        overview_service=overview_service,
+        map_aggregator=_aircraft_at(5.21, -4.78, 2.96, yaw_quaternion_z=-0.2328, yaw_quaternion_w=0.9725),
+    )
+    response = client.post(
+        "/commands/actions/start",
+        headers=_headers(client),
+        json={"request_id": "overview-one-line", "command_id": CommandId.POWERLINE_OVERVIEW_UPDATE.value},
+    ).json()
+
+    assert response["accepted"] is False
+    message = response["rejection"]["message"]
+    assert message.startswith(
+        "at least 4 live powerline lines are required; the PL mapper has 1 live line (measured): "
+        "id 1 at [-5.71, -1.50, 6.32] m (drone frame, in view)"
+    ), message
+    assert "the vehicle is at [5.21, -4.78, 2.96] m (world), heading -27 deg, pose " in message, message
+    assert overview_service.requests == []
+
+
+def test_provider_refusal_of_the_overview_also_names_the_lines_and_the_aircraft():
+    class _RejectingOverviewService(_FakeOverviewService):
+        def update(self, *, timeout_s, flight_id=""):
+            return {"success": False, "message": "no fresh measured powerline sample"}
+
+    status = _perception_status()
+    status.handle_live_powerline(
+        SimpleNamespace(
+            lines=[_single_line(line_id, 1.0 * line_id, 0.5, 4.0, in_view=line_id != 4) for line_id in range(1, 5)],
+            estimate=1,
+        )
+    )
+    client = _client(
+        perception_status=status,
+        overview_service=_RejectingOverviewService(),
+        map_aggregator=_aircraft_at(0.0, 1.0, 2.0),
+    )
+    message = client.post(
+        "/commands/actions/start",
+        headers=_headers(client),
+        json={"request_id": "overview-provider", "command_id": CommandId.POWERLINE_OVERVIEW_UPDATE.value},
+    ).json()["rejection"]["message"]
+
+    assert message.startswith("no fresh measured powerline sample; the PL mapper has 4 live lines (measured): "), message
+    assert "id 4 at [4.00, 0.50, 4.00] m (drone frame, out of view)" in message
+    assert "the vehicle is at [0.00, 1.00, 2.00] m (world), heading 0 deg" in message
+
+
+def test_refusal_without_a_drone_awareness_says_the_position_is_unknown():
+    status = _perception_status()
+    status.handle_live_powerline(SimpleNamespace(lines=[], estimate=1))
+    client = _client(perception_status=status)
+    message = client.post(
+        "/commands/actions/start",
+        headers=_headers(client),
+        json={"request_id": "overview-no-pose", "command_id": CommandId.POWERLINE_OVERVIEW_UPDATE.value},
+    ).json()["rejection"]["message"]
+
+    assert "the PL mapper has no live lines (measured)" in message
+    assert "the vehicle position is unknown (no drone awareness received)" in message
+
+
+def test_live_lines_summary_before_any_sample_and_beyond_the_limit():
+    cache = PerceptionStatusCache()
+    assert cache.live_lines_summary() == "the PL mapper has published no live lines"
+    cache.handle_live_powerline(
+        SimpleNamespace(lines=[_single_line(i, 0.0, 0.0, 1.0) for i in range(10)], estimate=1)
+    )
+    summary = cache.live_lines_summary(limit=3)
+    assert summary.startswith("the PL mapper has 10 live lines (measured): id 0 at [0.00, 0.00, 1.00] m"), summary
+    assert summary.endswith("; 7 more"), summary
+    # Recordings and publishers without line headers or poses still produce a summary.
+    cache.handle_live_powerline(SimpleNamespace(lines=[object()]))
+    assert cache.live_lines_summary() == (
+        "the PL mapper has 1 live line (unspecified): id 0 at [0.00, 0.00, 0.00] m (unknown frame, out of view)"
+    )

@@ -1728,6 +1728,7 @@ def create_app(
             ),
             event_log=event_log,
             flight_id_provider=runtime_flight_data.open_flight_id,
+            vehicle_position_provider=lambda: runtime_map.vehicle_position_text(),
         )
         register_flight_data_command_handlers(
             dispatcher,

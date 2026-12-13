@@ -106,6 +106,8 @@ class RuntimeMapAggregator:
         self.map_frame_id = map_frame_id
         self._lock = RLock()
         self._drone_pose: _StampedValue | None = None
+        # Wall-clock receive time of the newest pose (its stamp can be sim time).
+        self._drone_pose_received_at: datetime | None = None
         self._live_powerline: _StampedValue | None = None
         self._stored_powerline: _StampedValue | None = None
         self._target_state: _StampedValue | None = None
@@ -264,6 +266,7 @@ class RuntimeMapAggregator:
         with self._lock:
             if pose is not None:
                 self._drone_pose = _StampedValue(pose, timestamp)
+                self._drone_pose_received_at = now or _utc_now()
                 self._append_trail(_point_from_pose(source_pose) or Point3D(x=pose.position.x, y=pose.position.y, z=pose.altitude_m or 0.0), timestamp)
             if getattr(message, "has_target", False) and getattr(message, "target_position_known", False):
                 target = _target_state_from_message(getattr(message, "target", None), timestamp)
@@ -280,8 +283,30 @@ class RuntimeMapAggregator:
             return
         with self._lock:
             self._drone_pose = _StampedValue(pose, timestamp)
+            self._drone_pose_received_at = now or _utc_now()
             self._append_trail(_point_from_pose(source_pose) or Point3D(x=pose.position.x, y=pose.position.y, z=pose.altitude_m or 0.0), timestamp)
             self._dirty = True
+
+    def vehicle_position_text(self, *, now: datetime | None = None) -> str:
+        """Where the aircraft is, as a refusal names it (Core's combined drone awareness).
+
+        E.g. "the vehicle is at [5.21, -4.78, 2.96] m (world), heading -27 deg, pose 0.1 s old".
+        """
+        with self._lock:
+            stamped = self._drone_pose
+            received_at = self._drone_pose_received_at
+        if stamped is None:
+            return "the vehicle position is unknown (no drone awareness received)"
+        pose = stamped.value
+        altitude = pose.altitude_m if pose.altitude_m is not None else float("nan")
+        heading = f", heading {pose.yaw_degrees:.0f} deg" if pose.yaw_degrees is not None else ""
+        age = ""
+        if received_at is not None:
+            age = f", pose {max(0.0, ((now or _utc_now()) - received_at).total_seconds()):.1f} s old"
+        return (
+            f"the vehicle is at [{pose.position.x:.2f}, {pose.position.y:.2f}, {altitude:.2f}] m "
+            f"({self.map_frame_id}){heading}{age}"
+        )
 
     def handle_live_powerline(self, message: Any, *, now: datetime | None = None) -> None:
         timestamp = now or _message_time(message) or _utc_now()
