@@ -588,3 +588,40 @@ def test_px4_faults_are_logged_once_per_change(caplog, monkeypatch):
         ("WARNING", "PX4 reports battery critical (disarmed: PX4 refuses to arm while it lasts)"),
         ("INFO", "PX4 no longer reports battery low (still reported: battery critical)"),
     ]
+
+
+def test_a_stopped_px4_battery_status_is_logged_once_and_its_return(caplog, monkeypatch):
+    """S023: PX4 SITL's battery simulator stopped at an arm while PX4 ran on; III said nothing."""
+    monkeypatch.setattr(logging.getLogger("iii_drone_runtime.px4_health"), "propagate", True)
+    cache = _ros_cache(armed=True, in_air=True)
+    cache.handle_battery_status_message(SimpleNamespace(remaining=0.99, voltage_v=24.3, current_a=-1.0, warning=0))
+    t0 = cache._telemetry_at["battery"]
+    with caplog.at_level(logging.INFO, logger="iii_drone_runtime.px4_health"):
+        cache._last_vehicle_status_at = t0 + timedelta(seconds=4)
+        cache.check_battery_status_stream(t0 + timedelta(seconds=4))  # within PX4's 5 s: nothing
+        for later in (6, 7, 8):
+            cache._last_vehicle_status_at = t0 + timedelta(seconds=later)
+            cache.check_battery_status_stream(t0 + timedelta(seconds=later))
+        cache.handle_battery_status_message(SimpleNamespace(remaining=0.99, voltage_v=24.3, current_a=-1.0, warning=0))
+        cache.check_battery_status_stream()
+        cache.check_battery_status_stream()
+
+    records = [(record.levelname, record.getMessage()) for record in caplog.records]
+    assert len(records) == 2
+    assert records[0][0] == "WARNING"
+    assert records[0][1].startswith("PX4's battery status stopped: none for 6.0 s (last at ")
+    assert "while PX4's vehicle status runs on (armed)" in records[0][1]
+    assert records[1][0] == "INFO" and records[1][1].startswith("PX4's battery status is back")
+
+
+def test_battery_and_vehicle_status_stopping_together_is_not_logged(caplog, monkeypatch):
+    """The DDS agent stops after every flight: both topics end together, which is no battery fault."""
+    monkeypatch.setattr(logging.getLogger("iii_drone_runtime.px4_health"), "propagate", True)
+    cache = _ros_cache(armed=False, in_air=False)
+    cache.handle_battery_status_message(SimpleNamespace(remaining=0.99, voltage_v=24.3, current_a=-1.0, warning=0))
+    t0 = cache._telemetry_at["battery"]
+    cache._last_vehicle_status_at = t0
+    with caplog.at_level(logging.INFO, logger="iii_drone_runtime.px4_health"):
+        cache.check_battery_status_stream(t0 + timedelta(seconds=30))
+
+    assert caplog.records == []
