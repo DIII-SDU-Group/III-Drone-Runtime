@@ -502,11 +502,10 @@ class RosPx4StateCache:
         if stopped:
             LOGGER.warning(
                 "PX4's battery status stopped: none for %.1f s (last at %s) while PX4's vehicle status runs on "
-                "(%s); PX4 flags its battery unhealthy after %.0f s without one and then refuses to arm",
+                "(%s); PX4 has no current battery state, and refuses to arm once it flags the battery unhealthy",
                 battery_age,
                 battery_at.isoformat(),
                 "armed" if armed else "disarmed" if armed is False else "arming state unknown",
-                PX4_BATTERY_STATUS_TIMEOUT_S,
             )
         else:
             LOGGER.info("PX4's battery status is back (last at %s)", battery_at.isoformat())
