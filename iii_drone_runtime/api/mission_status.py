@@ -261,6 +261,16 @@ class MissionStatusCache:
                 and str(getattr(message, "exit_reason", ""))
                 else None
             ),
+            # The last cancelled mission start: PX4 left III Mission (the RC
+            # switch's Mission position) during its hold; no mission started.
+            "start_cancelled_at": (
+                stamp.isoformat()
+                if (stamp := _stamp_datetime(getattr(message, "start_cancelled_stamp", None))) is not None
+                else None
+            ),
+            "start_cancelled_mission_id": str(getattr(message, "start_cancelled_mission_id", "") or "") or None,
+            "start_cancelled_elapsed_s": round(float(getattr(message, "start_cancelled_elapsed_s", 0.0) or 0.0), 2),
+            "start_cancelled_px4_nav_state": int(getattr(message, "start_cancelled_px4_nav_state", 255)),
             "mission_state_label": getattr(message, "mission_state_label", "unknown"),
             "required_modes": list(getattr(message, "required_modes", [])),
             "registered_modes": list(getattr(message, "registered_modes", [])),

@@ -672,3 +672,23 @@ def test_a_missing_capability_rejection_names_supervisions_reason():
     cache.handle_message(_ready_status(required_capabilities=["perception"], missing_capabilities=[],
                                        capability_reason=""))
     assert cache.state().latest["activation_allowed"] is True
+
+
+def test_mission_status_reports_a_cancelled_mission_start():
+    cache = MissionStatusCache()
+    cache.handle_message(
+        _ready_status(
+            start_cancelled_mission_id="reach-charge-leave-experimental",
+            start_cancelled_elapsed_s=0.6000001,
+            start_cancelled_px4_nav_state=2,
+            start_cancelled_stamp=SimpleNamespace(sec=1_765_281_600, nanosec=0),
+        )
+    )
+    latest = cache.state().latest
+    assert latest["start_cancelled_at"].startswith("2025-12-09T")
+    assert latest["start_cancelled_mission_id"] == "reach-charge-leave-experimental"
+    assert latest["start_cancelled_elapsed_s"] == 0.6
+    assert latest["start_cancelled_px4_nav_state"] == 2
+
+    cache.handle_message(_ready_status(start_cancelled_stamp=SimpleNamespace(sec=0, nanosec=0)))
+    assert cache.state().latest["start_cancelled_at"] is None
