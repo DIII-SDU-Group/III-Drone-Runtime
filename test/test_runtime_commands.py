@@ -669,6 +669,22 @@ def test_runtime_status_carries_the_iii_state_and_the_daemons_flight_data():
     assert "auto_stop" not in daemon_result
 
 
+
+def test_one_lifecycle_observation_reads_the_daemon_status_once():
+    """The 1 Hz observation shares one runtime_status between its readers (a daemon request each)."""
+    daemon = _FlightDataDaemonClient()
+    app = create_app(
+        settings=RuntimeApiSettings(runtime_id="test-runtime", runtime_name="Test Runtime", profile="real"),
+        system_adapter=RuntimeSystemAdapter(daemon_client=daemon, systemd=_FakeSystemd()),
+    )
+    daemon.calls.clear()
+    app.state.observe_iii_lifecycle()
+    assert daemon.calls.count(("runtime_status",)) == 1
+    # The next observation reads it again.
+    app.state.observe_iii_lifecycle()
+    assert daemon.calls.count(("runtime_status",)) == 2
+
+
 class _Listener:
     def __init__(self, notes=None):
         self.notes = notes
