@@ -216,6 +216,7 @@ def _app(profile="sim", *, gripper_status=None, on_cable=None, mode=None, vehicl
         arming_holds=fake_arming_holds(),
     ))
     client.daemon, client.systemd, client.payload = daemon, systemd, payload
+    client.awareness, client.mission = awareness, mission
     return client
 
 
@@ -335,7 +336,13 @@ def test_the_cli_endpoints_of_the_cable_hold_are_gone_and_the_payload_state_show
     assert client.get("/cli/cable-hold").status_code == 404
     assert "/cli/cable-hold" not in client.get("/openapi.json").json()["paths"]
     assert "cable_hold" not in client.get("/cli/vehicle/status").json()["latest"]
-    latest = client.get("/payload/status", headers=_headers(client)).json()["latest"]
+    headers = _headers(client)
+    # The caches go stale 2 s after their last message: on a loaded host the requests above
+    # (the OpenAPI document) took longer (W7 n1216b 1.3, CI 12-13). Fresh messages, then the read.
+    client.payload.handle_gripper_status(SimpleNamespace(gripper_status=PERCHED["gripper_status"]))
+    client.awareness.handle_message(SimpleNamespace(drone_location=3, on_cable_id=1, ground_altitude_estimate=0.0))
+    client.mission.handle_message(_mission_message([_mode(PERCHED["mode"], active=True)]))
+    latest = client.get("/payload/status", headers=headers).json()["latest"]
     assert latest["cable_hold_reason"] == ("the gripper reports CLOSED (latched); Core reports the aircraft on the "
                                            "cable; the cable mission mode cable_charging is active")
     clear = _app("real", gripper_status=0)
