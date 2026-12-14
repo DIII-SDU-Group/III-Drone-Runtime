@@ -69,3 +69,20 @@ def test_session_files_rotate_and_old_sessions_are_pruned(tmp_path):
     current = logs.session_root / "runtime-api.jsonl"
     rotated = logs.session_root / "runtime-api.1.jsonl"
     assert rotated.is_file() and current.stat().st_size < 400
+
+
+def test_each_session_names_its_boot_and_process(tmp_path: Path) -> None:
+    """The daemon copies only this boot's sessions into a flight (docs/flight-data.md "Operator commands")."""
+    import os
+
+    from iii_drone_runtime.api import session_logs
+
+    logs = RuntimeSessionLogs(tmp_path / "logs")
+    info = json.loads((logs.session_root / "session.json").read_text(encoding="utf-8"))
+    assert info["session_id"] == logs.session_id and info["pid"] == os.getpid()
+    assert info["boot_id"] == session_logs.read_boot_id() and info["monotonic_ns"] > 0
+    assert info["started_at"].endswith("Z")
+    later = RuntimeSessionLogs(tmp_path / "logs")
+    later_info = json.loads((later.session_root / "session.json").read_text(encoding="utf-8"))
+    assert later_info["monotonic_ns"] > info["monotonic_ns"]
+    assert session_logs.read_boot_id(tmp_path / "missing") == ""

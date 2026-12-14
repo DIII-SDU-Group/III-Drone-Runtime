@@ -318,6 +318,33 @@ def test_cli_flight_data_px4_download_forwards_to_the_daemon():
     assert client.post("/cli/flight-data/px4-download", json={"flights": ["../etc"]}).status_code == 400
 
 
+def test_cli_flight_data_cut_forwards_to_the_daemon_and_the_gui_command_too():
+    monitor = flight_data_monitor(reader=DaemonFlightData(daemon_flight_data(profile="real")))
+    calls = []
+
+    def cut(note):
+        calls.append(note)
+        if note == "armed":
+            return {"ok": False, "code": "FLIGHT_CUT_REFUSED", "error": "the aircraft is armed: disarm first"}
+        return {"ok": True, "result": {"closed": "2026-12-14_10-00-00Z", "opened": "2026-12-14_10-30-00Z"}}
+
+    monitor._cut_requester = cut
+    client = TestClient(
+        create_app(
+            RuntimeApiSettings(runtime_id="test-runtime", runtime_name="Test Runtime", profile="real"),
+            flight_data_monitor=monitor,
+        )
+    )
+    reply = client.post("/cli/flight-data/cut", json={"note": "battery swap"}).json()
+    assert reply == {"ok": True, "result": {"closed": "2026-12-14_10-00-00Z", "opened": "2026-12-14_10-30-00Z"}}
+    refused = client.post("/cli/flight-data/cut", json={"note": "armed"}).json()
+    assert refused == {"ok": False, "code": "FLIGHT_CUT_REFUSED", "error": "the aircraft is armed: disarm first"}
+    assert client.post("/cli/flight-data/cut", json={"note": 5}).status_code == 400
+    assert client.post("/cli/flight-data/cut").json()["ok"] is True
+    assert calls == ["battery swap", "armed", None]
+    assert "/cli/flight-data/cut" in client.get("/openapi.json").json()["paths"]
+
+
 def test_cli_flight_data_px4_download_names_px4_logs_or_only_lists():
     monitor = flight_data_monitor(reader=DaemonFlightData(daemon_flight_data(profile="real")))
     calls = []

@@ -71,6 +71,7 @@ FLIGHT_BASICS_COMMANDS = frozenset(
         CommandId.OPTI_TRACK_CALIBRATION_IMPORT.value,
         CommandId.FLIGHT_DATA_STATUS.value,
         CommandId.FLIGHT_DATA_LIST.value,
+        CommandId.FLIGHT_DATA_CUT.value,
     }
 )
 

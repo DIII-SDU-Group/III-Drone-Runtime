@@ -509,6 +509,9 @@ def create_app(
         download_requester=getattr(
             getattr(runtime_system, "daemon_client", None), "flight_data_px4_download", None
         ),
+        cut_requester=getattr(
+            getattr(runtime_system, "daemon_client", None), "flight_data_cut", None
+        ),
     )
     if runtime_flight_data.event_sink is None:
         runtime_flight_data.event_sink = publish_runtime_event
@@ -2749,6 +2752,38 @@ def create_app(
             mutating=not list_logs,
         )
         return reply
+
+    @app.post("/cli/flight-data/cut")
+    def cli_flight_data_cut(body: dict = Body(default_factory=dict)) -> dict:
+        """Cut the open flight (``iii flight-data cut [--note]``).
+
+        Body: ``{"note": "battery swap"}`` (optional). The daemon closes the
+        open flight cleanly (bag split and its metadata written, PX4's logs
+        listed, journal and events copied) and opens the next; it answers once
+        the closed flight is complete: ``{"ok": true, "result": {"closed",
+        "opened"}}``. Refused while PX4 reports the aircraft armed or in the
+        air, or a mission or custom operation is active.
+        """
+
+        body = body if isinstance(body, dict) else {}
+        note = body.get("note")
+        if note is not None and not isinstance(note, str):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="note must be text")
+        request_id = f"cli-{uuid.uuid4()}"
+        requesters.note_command("remote-cli", request_id)
+        reply = runtime_flight_data.request_cut(note)
+        event_log.record_command_decision(
+            command_id=CommandId.FLIGHT_DATA_CUT.value,
+            request_id=request_id,
+            accepted=bool(reply.get("ok")),
+            reason=None if reply.get("ok") else str(reply.get("error")),
+            source=EventSource.RUNTIME,
+            client_label="remote-cli",
+            mutating=True,
+        )
+        if not reply.get("ok"):
+            return {"ok": False, "code": reply.get("code"), "error": reply.get("error")}
+        return {"ok": True, "result": {key: value for key, value in reply.items() if key != "ok"}}
 
     @app.get("/cli/px4/parameter-baseline")
     def cli_px4_parameter_baseline() -> dict:

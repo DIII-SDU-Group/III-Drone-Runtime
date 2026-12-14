@@ -241,6 +241,7 @@ def test_handler_permission_metadata_is_visible_for_all_operator_classes():
     assert metadata[CommandId.CUSTOM_OPERATION_VALIDATE.value]["permission"] == "read_only"
     assert metadata[CommandId.FLIGHT_DATA_LIST.value]["permission"] == "read_only"
     assert metadata[CommandId.FLIGHT_DATA_STATUS.value]["permission"] == "read_only"
+    assert metadata[CommandId.FLIGHT_DATA_CUT.value]["permission"] == "mutating"
     assert metadata[CommandId.CONFIGURATION_LIST_SNAPSHOTS.value]["permission"] == "read_only"
     assert metadata[CommandId.PAYLOAD_GRIPPER_OPEN.value]["permission"] == "mutating"
     assert metadata[CommandId.PERCEPTION_PL_MAPPER_START.value]["permission"] == "mutating"
