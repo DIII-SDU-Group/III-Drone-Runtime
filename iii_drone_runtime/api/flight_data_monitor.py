@@ -114,8 +114,11 @@ class FlightDataMonitor:
         clock: Callable[[], float] = monotonic,
         stale_seconds: float = STATUS_STALE_SECONDS,
         download_requester: Callable[[list[str], bool], dict[str, Any]] | None = None,
+        cut_requester: Callable[..., dict[str, Any]] | None = None,
     ):
         self._reader = status_reader
+        # (note) -> the daemon's reply to flight_data_cut.
+        self._cut_requester = cut_requester
         # (flights, all) -> the daemon's reply to flight_data_px4_download.
         self._requester = download_requester
         self.tree = tree
@@ -256,6 +259,25 @@ class FlightDataMonitor:
             px4_reboot=status.px4_reboot,
             flights=flights,
         )
+
+    def request_cut(self, note: str | None = None) -> dict[str, Any]:
+        """Cut the open flight (the daemon answers once the closed flight is complete)."""
+        requester = self._cut_requester
+        if requester is None:
+            return {"ok": False, "code": "FLIGHT_CUT_REFUSED", "error": "the system daemon client cannot cut flights"}
+        try:
+            reply = requester(note)
+        except Exception as exc:
+            return {"ok": False, "code": "FLIGHT_CUT_REFUSED", "error": f"the system daemon did not answer: {exc}"}
+        if not isinstance(reply, dict):
+            return {"ok": False, "error": "the system daemon's reply is not an object"}
+        if reply.get("ok") is False:
+            self._emit("flight_data", f"flight cut refused: {reply.get('error')}", "warning", {})
+            return reply
+        result = reply.get("result") if isinstance(reply.get("result"), dict) else {}
+        self._emit("flight_data", f"flight {result.get('closed')} cut; flight {result.get('opened')} open", "info",
+                   {"closed": result.get("closed"), "opened": result.get("opened")})
+        return {"ok": True, **result}
 
     def request_px4_download(
         self,
@@ -504,7 +526,8 @@ def _pulled_key(pulled: dict[str, Any] | None) -> tuple | None:
 
 
 class FlightDataCommandHandlers:
-    """Read-only ``flight_data.status`` and ``flight_data.list``."""
+    """Read-only ``flight_data.status`` and ``flight_data.list``; ``flight_data.cut``
+    (``{"note": ...}``): the operator's cut, answered once the closed flight is complete."""
 
     def __init__(self, *, monitor: FlightDataMonitor, event_log: RuntimeEventLog):
         self.monitor = monitor
@@ -522,9 +545,22 @@ class FlightDataCommandHandlers:
                 transport="system_daemon",
                 summary=summary,
             )
+        registry.register_action(
+            CommandId.FLIGHT_DATA_CUT.value,
+            self.handle,
+            permission=HandlerPermission.MUTATING,
+            transport="system_daemon",
+            summary="Cut the open flight: close it cleanly and open the next (never while armed)",
+        )
 
     def handle(self, request: CommandRequest) -> ActionStartResponse:
         try:
+            if request.command_id == CommandId.FLIGHT_DATA_CUT.value:
+                note = (request.parameters or {}).get("note")
+                reply = self.monitor.request_cut(str(note) if note else None)
+                if not reply.get("ok"):
+                    return self._reject(request, str(reply.get("error") or "the flight cut was refused"))
+                return self._ok(request, {key: value for key, value in reply.items() if key != "ok"})
             if request.command_id == CommandId.FLIGHT_DATA_STATUS.value:
                 return self._ok(request, {"flight_data": self.monitor.cli_status()})
             if request.command_id == CommandId.FLIGHT_DATA_LIST.value:

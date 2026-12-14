@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import time
@@ -31,6 +33,38 @@ def _record(event: Any) -> dict[str, Any]:
 MAX_FILE_BYTES = 20_000_000
 KEEP_SESSIONS = 50
 KEEP_BYTES = 200_000_000
+# Beside each session's events: the boot and process that wrote them. The
+# daemon copies only this boot's sessions into the open flight, in their start
+# order on the boot's monotonic clock (docs/flight-data.md "Operator commands").
+SESSION_FILE = "session.json"
+BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+
+
+def read_boot_id(path: Path = BOOT_ID_PATH) -> str:
+    try:
+        return path.read_text(encoding="ascii").strip()
+    except OSError:  # silent: absent or unreadable; the session names no boot
+        return ""
+
+
+def write_session_file(session_root: Path, session_id: str, *, boot_id: str | None = None,
+                       pid: int | None = None, monotonic_ns: int | None = None) -> Path:
+    """``session.json``: ``session_id``, ``boot_id``, ``pid``, ``monotonic_ns``, ``started_at`` (fsynced)."""
+    document = {
+        "session_id": session_id,
+        "boot_id": read_boot_id() if boot_id is None else boot_id,
+        "pid": os.getpid() if pid is None else pid,
+        "monotonic_ns": time.monotonic_ns() if monotonic_ns is None else monotonic_ns,
+        "started_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+    }
+    path = session_root / SESSION_FILE
+    staging = session_root / f".{SESSION_FILE}.tmp"
+    with staging.open("w", encoding="utf-8") as stream:
+        stream.write(json.dumps(document, sort_keys=True) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(staging, path)
+    return path
 
 
 def prune_sessions(sessions: Path, *, keep: int = KEEP_SESSIONS, keep_bytes: int = KEEP_BYTES) -> list[str]:
@@ -89,6 +123,10 @@ class RuntimeSessionLogs:
         self.session_id = f"runtime-{uuid4().hex[:24]}"
         self.session_root = root / "sessions" / self.session_id
         self.session_root.mkdir(parents=True, exist_ok=True)
+        try:
+            write_session_file(self.session_root, self.session_id)
+        except OSError:  # silent: without it the daemon copies nothing of this session
+            pass
         prune_sessions(root / "sessions", keep=KEEP_SESSIONS)
         self._closed = False
 

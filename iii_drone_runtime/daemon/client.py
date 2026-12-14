@@ -61,7 +61,7 @@ PROGRESS_PROBE_TIMEOUT_S = 10.0
 # (``iii_drone_contracts.requester``) unless the caller names one. An older
 # daemon ignores the key.
 STATE_CHANGING_COMMANDS = LIFECYCLE_COMMANDS + (
-    "px4_reboot", "flight_data_px4_download", "autoboot", "kill_session", "lifecycle_check",
+    "px4_reboot", "flight_data_px4_download", "flight_data_cut", "autoboot", "kill_session", "lifecycle_check",
     "viz_start", "viz_stop", "record_request",
 )
 
@@ -410,6 +410,24 @@ class DaemonClient:
             return {"ok": True, "result": self._request(request, timeout_sec=5.0)}
         except DaemonCommandRefused as exc:
             return {"ok": False, "code": exc.code, "error": str(exc)}
+
+    def flight_data_cut(self, note: str | None = None, *, requester: dict | None = None) -> dict:
+        """Cut the open flight (``iii flight-data cut``, the GUI's "Cut flight").
+
+        The daemon answers once the closed flight is complete (its bag's
+        metadata written, up to about 30 s): ``{"ok": true, "result":
+        {"closed", "opened"}}`` or ``{"ok": false, "code", "error"}`` (refused
+        while armed, in the air or during a mission or custom operation).
+        """
+        request: dict = {"command": "flight_data_cut"}
+        if note:
+            request["note"] = str(note)
+        if requester:
+            request["requester"] = requester
+        try:
+            return {"ok": True, "result": self._request(request, timeout_sec=45.0)}
+        except DaemonCommandRefused as exc:
+            return {**exc.response, "ok": False, "code": exc.code, "error": str(exc)}
 
     def px4_reboot(self, *, force: bool = False, check: bool = False, requester: dict | None = None) -> dict:
         """Ask the daemon to reboot the flight controller (``check``: only its refusals).
