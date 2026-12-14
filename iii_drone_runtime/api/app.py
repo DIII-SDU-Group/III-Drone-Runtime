@@ -712,7 +712,7 @@ def create_app(
 
     def supervised_system_state() -> SystemDomainState:
         state = runtime_supervision_health.state()
-        status = runtime_system.status()
+        status = shared_runtime_system_status()
         fallback_available = status.daemon_socket_state == "responding"
         if state.source_availability != "unavailable" and not fallback_available:
             return state
@@ -783,6 +783,10 @@ def create_app(
     # the preflight checks): on the Pi a fifth of the runtime API's CPU, and
     # ~10 recorder status calls per second. Reads outside a refresh (requests,
     # commands) still build their own.
+    # The same holds for the daemon's runtime_status: the system state is read
+    # by the mission state, every permission gate and the system domain, each
+    # a daemon request (and a setup-drift check in the daemon); about ten per
+    # second on an idle Pi (2026-12-14). One refresh reads it once.
     mission_state_scope = threading.local()
 
     def sharing_one_mission_state(refresh):
@@ -792,13 +796,23 @@ def create_app(
                 return refresh(*args, **kwargs)
             mission_state_scope.active = True
             mission_state_scope.state = None
+            mission_state_scope.system_status = None
             try:
                 return refresh(*args, **kwargs)
             finally:
                 mission_state_scope.active = False
                 mission_state_scope.state = None
+                mission_state_scope.system_status = None
 
         return wrapper
+
+    def shared_runtime_system_status():
+        """The daemon's status: once per refresh inside one, else read now."""
+        if not getattr(mission_state_scope, "active", False):
+            return runtime_system.status()
+        if mission_state_scope.system_status is None:
+            mission_state_scope.system_status = runtime_system.status()
+        return mission_state_scope.system_status
 
     def effective_mission_state() -> MissionDomainState:
         if not getattr(mission_state_scope, "active", False):
@@ -1621,11 +1635,12 @@ def create_app(
             return
         periodic_outcome("arming hold update", None)
 
+    @sharing_one_mission_state
     def observe_iii_lifecycle() -> None:
         """Once a second: III's state, the daemon's flight data, the arming holds."""
         sync_arming_holds()
         try:
-            runtime_lifecycle.observe(runtime_system.status())
+            runtime_lifecycle.observe(shared_runtime_system_status())
             runtime_flight_data.refresh()
             observed_log_session["session"] = active_log_session()
             publish_system_state()
