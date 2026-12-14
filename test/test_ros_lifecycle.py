@@ -38,11 +38,14 @@ class _FakeExecutor:
 class _FakeExecutors:
     def __init__(self, executor):
         self._executor = executor
-        self.thread_counts = []
+        self.created = []
 
-    def MultiThreadedExecutor(self, *, num_threads):
-        self.thread_counts.append(num_threads)
+    def SingleThreadedExecutor(self):
+        self.created.append("single")
         return self._executor
+
+    def MultiThreadedExecutor(self, *args, **kwargs):
+        raise AssertionError("the Runtime spins its node on one thread")
 
 
 class _FakeRclpy:
@@ -85,7 +88,7 @@ def test_ros_executor_starts_and_stops_cleanly_with_fake_rclpy():
     assert status.available is True
     assert lifecycle.status().running is True
     assert fake.init_called is True
-    assert fake.executors.thread_counts == [2]
+    assert fake.executors.created == ["single"]
     assert fake.executor.spin_count > 0
 
     stopped = lifecycle.stop()

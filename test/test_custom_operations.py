@@ -1,4 +1,6 @@
+import logging
 from iii_drone_runtime.api.custom_operations import (
+    POSITION_FRAMES,
     NonblockingCustomOperationClient,
     OperationReadinessContext,
     RosCustomOperationTransport,
@@ -152,7 +154,8 @@ def test_ros_action_transport_waits_for_goal_acceptance_and_forwards_result(monk
 
     assert goal.accepted is True
     assert feedback == [{"progress": 0.5}]
-    assert results == [{"success": True, "cancelled": False, "status": 4, "error": ""}]
+    assert results == [{"success": True, "cancelled": False, "status": 4, "error": "", "error_code": "",
+                        "goal_refused": False}]
     assert goal._result_future is not None
     assert goal.cancel() is True
     assert goal_handle.cancelled is True
@@ -271,7 +274,7 @@ def _ready_context(**overrides):
         "custom_operation_mode_registered": True,
         "custom_operation_mode_active": True,
         "active_operation_id": None,
-        "available_frames": {"map", "drone"},
+        "available_frames": set(POSITION_FRAMES),
         "available_target_ids": {7, 9},
         "available_cable_ids": {1, 2},
     }
@@ -279,10 +282,27 @@ def _ready_context(**overrides):
     return OperationReadinessContext(**values)
 
 
+def test_position_targets_are_given_in_the_world_or_the_drone_frame():
+    for frame in ("world", "drone"):
+        _, reasons = validate_operation_request(
+            "fly_to_position",
+            {"frame_id": frame, "x": 1, "y": 0, "z": 0, "yaw": 0},
+            context=_ready_context(),
+        )
+        assert reasons == [], frame
+    for frame in ("map", "powerline", "target"):
+        _, reasons = validate_operation_request(
+            "fly_to_position",
+            {"frame_id": frame, "x": 1, "y": 0, "z": 0, "yaw": 0},
+            context=_ready_context(),
+        )
+        assert f"frame is unavailable: {frame}" in reasons, frame
+
+
 def test_validate_only_checks_mode_active_operation_frames_targets_and_ranges():
     ok, reasons = validate_operation_request(
         "fly_to_position",
-        {"frame_id": "map", "x": "1", "y": 2, "z": 3, "yaw": 0},
+        {"frame_id": "world", "x": "1", "y": 2, "z": 3, "yaw": 0},
         context=_ready_context(),
     )
     assert reasons == []
@@ -362,7 +382,7 @@ def test_one_active_operation_at_a_time_and_rejection_reasons_surface():
     client = NonblockingCustomOperationClient(transport=transport, readiness_provider=_ready_context)
 
     active = client.start("hover", {"duration_s": 2.0}, request_id="req-1")
-    rejected = client.start("fly_to_position", {"frame_id": "map", "x": 0, "y": 0, "z": 0, "yaw": 0}, request_id="req-2")
+    rejected = client.start("fly_to_position", {"frame_id": "world", "x": 0, "y": 0, "z": 0, "yaw": 0}, request_id="req-2")
 
     assert active.status == "running"
     assert rejected.status == "rejected"
@@ -385,8 +405,8 @@ def test_cancel_active_has_nonblocking_cancel_semantics():
 
 def test_all_supported_operation_helpers_validate_with_expected_arguments():
     operation_arguments = {
-        "fly_to_position": {"frame_id": "map", "x": 0, "y": 0, "z": 1, "yaw": 0},
-        "cable_aware_fly_to_position": {"frame_id": "map", "x": 0, "y": 0, "z": 1, "yaw": 0},
+        "fly_to_position": {"frame_id": "world", "x": 0, "y": 0, "z": 1, "yaw": 0},
+        "cable_aware_fly_to_position": {"frame_id": "world", "x": 0, "y": 0, "z": 1, "yaw": 0},
         "fly_to_object": {"target_id": 7},
         "cable_landing": {"target_cable_id": 1},
         "cable_takeoff": {"target_cable_id": 1, "target_cable_distance": 0.5},
@@ -413,3 +433,112 @@ def test_ros_transport_fails_closed_until_runtime_ros_node_exists():
 
     assert goal.accepted is False
     assert goal.reason == "runtime ROS node is unavailable for CustomOperation"
+
+
+def test_each_operation_result_is_logged_when_it_reaches_the_runtime_api(caplog, monkeypatch):
+    # N86 2026-12-12: the Custom Operation's result line and this one give the hop's latency
+    # from the flight record (the Runtime API's journal), for the GUI's operations in the field.
+    transport = _FakeTransport()
+    client = NonblockingCustomOperationClient(
+        transport=transport, readiness_provider=_ready_context, event_sink=lambda _event: None)
+    # ROS's launch logger class (launch_testing plugin) does not propagate.
+    monkeypatch.setattr(logging.getLogger("iii_drone_runtime.operations"), "propagate", True)
+    caplog.set_level("INFO", logger="iii_drone_runtime.operations")
+
+    ok = client.start("hover", {"duration_s": 2.0}, request_id="req-ok")
+    transport.result_callbacks["req-ok"]({"success": True})
+    failed = client.start("hover", {"duration_s": 2.0}, request_id="req-failed")
+    transport.result_callbacks["req-failed"]({"success": False, "error": "maneuver rejected",
+                                              "error_code": "GOAL_REFUSED"})
+
+    lines = [(record.levelname, record.getMessage()) for record in caplog.records
+             if record.name == "iii_drone_runtime.operations"]
+    assert lines[0][0] == "INFO"
+    assert lines[0][1].startswith("Custom operation hover succeeded after ")
+    assert f"operation {ok.operation_id}, request req-ok" in lines[0][1]
+    assert lines[1][0] == "WARNING"
+    # The stable code is one key=value in the line (greppable in the flight record).
+    assert lines[1][1].endswith(
+        f"(operation {failed.operation_id}, request req-failed) [reason_code=GOAL_REFUSED]: maneuver rejected")
+
+
+def test_ros_action_transport_forwards_the_results_reason_code(monkeypatch):
+    """A failed Custom Operation's error_code and goal_refused reach the operation's result."""
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    class Future:
+        def __init__(self, result):
+            self._result = result
+
+        def add_done_callback(self, callback):
+            callback(self)
+
+        def result(self):
+            return self._result
+
+    class GoalHandle:
+        accepted = True
+
+        def get_result_async(self):
+            result = SimpleNamespace(
+                success=False,
+                error="cable_aware_fly_to_position rejected: the target is 1.8000 m from conductor 4",
+                error_code="TARGET_TOO_CLOSE_TO_CONDUCTOR",
+                goal_refused=True,
+            )
+            return Future(SimpleNamespace(status=6, result=result))
+
+        def cancel_goal_async(self):
+            pass
+
+    class ActionClient:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def wait_for_server(self, *, timeout_sec):
+            return True
+
+        def send_goal_async(self, _goal, *, feedback_callback):
+            return Future(GoalHandle())
+
+    action_module = ModuleType("rclpy.action")
+    action_module.ActionClient = ActionClient
+    monkeypatch.setitem(sys.modules, "rclpy.action", action_module)
+    action_msgs_module = ModuleType("action_msgs")
+    action_msgs_msg_module = ModuleType("action_msgs.msg")
+    action_msgs_msg_module.GoalStatus = SimpleNamespace(STATUS_SUCCEEDED=4, STATUS_CANCELED=5)
+    action_msgs_module.msg = action_msgs_msg_module
+    monkeypatch.setitem(sys.modules, "action_msgs", action_msgs_module)
+    monkeypatch.setitem(sys.modules, "action_msgs.msg", action_msgs_msg_module)
+    interfaces_module = ModuleType("iii_drone_interfaces")
+    interfaces_action_module = ModuleType("iii_drone_interfaces.action")
+
+    class Goal:
+        pass
+
+    interfaces_action_module.CustomOperation = SimpleNamespace(Goal=Goal)
+    interfaces_module.action = interfaces_action_module
+    monkeypatch.setitem(sys.modules, "iii_drone_interfaces", interfaces_module)
+    monkeypatch.setitem(sys.modules, "iii_drone_interfaces.action", interfaces_action_module)
+    monkeypatch.setattr(
+        "iii_drone_runtime.api.custom_operations.runtime_reentrant_callback_group",
+        lambda _node: "group",
+    )
+    results = []
+    transport = RosCustomOperationTransport(node=object())
+    transport.start(
+        operation="cable_aware_fly_to_position",
+        arguments={},
+        request_id="request",
+        feedback_callback=lambda _feedback: None,
+        result_callback=results.append,
+    )
+    assert results == [{
+        "success": False,
+        "cancelled": False,
+        "status": 6,
+        "error": "cable_aware_fly_to_position rejected: the target is 1.8000 m from conductor 4",
+        "error_code": "TARGET_TOO_CLOSE_TO_CONDUCTOR",
+        "goal_refused": True,
+    }]

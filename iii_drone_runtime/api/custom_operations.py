@@ -7,11 +7,17 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
+import logging
 import threading
 import uuid
 from typing import Any, Protocol
 
-from ..ros_services import runtime_reentrant_callback_group
+from iii_drone_contracts import CustomOperationResult, ManeuverReasonCode
+
+from ..ros_services import ONBOARD_SERVICE_RESPONSE_TIMEOUT_SECONDS, runtime_reentrant_callback_group
+
+
+LOGGER = logging.getLogger("iii_drone_runtime.operations")
 
 
 def _utc_now() -> datetime:
@@ -28,6 +34,11 @@ SUPPORTED_OPERATIONS = {
     "hover_by_object",
     "hover_on_cable",
 }
+
+
+# Position targets are given in the world frame or relative to the aircraft
+# (the configured /tf/world_frame_id and /tf/drone_frame_id).
+POSITION_FRAMES = frozenset({"world", "drone"})
 
 
 @dataclass(frozen=True)
@@ -152,7 +163,7 @@ class RosCustomOperationTransport:
         namespace: str = "/mission/custom_operation",
         *,
         node_provider: Callable[[], Any | None] | None = None,
-        goal_response_timeout_s: float = 3.0,
+        goal_response_timeout_s: float = ONBOARD_SERVICE_RESPONSE_TIMEOUT_SECONDS,
     ):
         self.node_provider = node_provider or (lambda: node)
         self.namespace = namespace.rstrip("/")
@@ -202,7 +213,7 @@ class RosCustomOperationTransport:
                 payload = {"serialization_error": str(exc)}
             try:
                 feedback_callback(payload)
-            except Exception:
+            except Exception:  # silent: a status read never fails; the fallback stands in
                 return
 
         send_future = self._action_client.send_goal_async(goal, feedback_callback=on_feedback)
@@ -230,17 +241,21 @@ class RosCustomOperationTransport:
                 status = int(getattr(wrapped, "status", 0))
                 cancelled = status == GoalStatus.STATUS_CANCELED
                 success = status == GoalStatus.STATUS_SUCCEEDED and bool(getattr(result, "success", True))
-                payload = {
-                    "success": success,
-                    "cancelled": cancelled,
-                    "status": "cancelled" if cancelled else status,
-                    "error": str(getattr(result, "error", "")),
-                }
+                # The stable reason code (error_code) goes with the message: clients decide on it.
+                payload = CustomOperationResult(
+                    success=success,
+                    cancelled=cancelled,
+                    status="cancelled" if cancelled else status,
+                    error=str(getattr(result, "error", "")),
+                    error_code="" if success else str(getattr(result, "error_code", "") or ""),
+                    goal_refused=not success and bool(getattr(result, "goal_refused", False)),
+                ).model_dump()
             except Exception as exc:
-                payload = {"success": False, "error": f"failed to receive {operation} result: {exc}"}
+                payload = {"success": False, "error": f"failed to receive {operation} result: {exc}",
+                           "error_code": ManeuverReasonCode.MANEUVER_FAILED.value}
             try:
                 result_callback(payload)
-            except Exception:
+            except Exception:  # silent: a status read never fails; the fallback stands in
                 return
 
         result_future.add_done_callback(on_result_done)
@@ -278,7 +293,7 @@ def _cancel_late_accepted_goal(future: Any) -> None:
         goal_handle = future.result()
         if goal_handle and goal_handle.accepted:
             goal_handle.cancel_goal_async()
-    except Exception:
+    except Exception:  # silent: teardown or cleanup, best effort
         # The original caller already received a typed rejection. There is no
         # further recovery possible when even the late response is unreadable.
         return
@@ -360,7 +375,8 @@ class NonblockingCustomOperationClient:
                 result_callback=result_callback,
             )
         except Exception as exc:
-            self.record_result(operation_id, {"success": False, "error": str(exc)})
+            self.record_result(operation_id, {"success": False, "error": str(exc),
+                                              "error_code": ManeuverReasonCode.MANEUVER_FAILED.value})
             return self.status(operation_id)
 
         with self._lock:
@@ -419,7 +435,8 @@ class NonblockingCustomOperationClient:
             goal = active.transport_goal
             operation_id = active.operation_id
         cancelled = bool(goal.cancel()) if goal is not None and hasattr(goal, "cancel") else False
-        self.record_result(operation_id, {"success": False, "cancelled": cancelled, "status": "cancelled"})
+        self.record_result(operation_id, {"success": False, "cancelled": cancelled, "status": "cancelled",
+                                          "error_code": ManeuverReasonCode.CANCELLED.value})
         return self.status(operation_id)
 
     def record_feedback(self, operation_id: str, feedback: dict[str, Any]) -> None:
@@ -443,6 +460,18 @@ class NonblockingCustomOperationClient:
             if self._active_operation_id == operation_id:
                 self._active_operation_id = None
             snapshot = self._copy_record(record)
+        # The time of this line is when the Custom Operation's result reached the Runtime API
+        # (and the GUI's operation status): with the Custom Operation's own result line it
+        # gives that hop's latency from the flight record (N86, 2026-12-12).
+        seconds = (snapshot.completed_at - snapshot.started_at).total_seconds()
+        if snapshot.status == "succeeded":
+            LOGGER.info("Custom operation %s succeeded after %.1f s (operation %s, request %s)",
+                        snapshot.operation, seconds, operation_id, snapshot.request_id)
+        else:
+            LOGGER.warning("Custom operation %s %s after %.1f s (operation %s, request %s) [reason_code=%s]: %s",
+                           snapshot.operation, snapshot.status, seconds, operation_id, snapshot.request_id,
+                           str(result.get("error_code") or "none"),
+                           str(result.get("error") or "no error given"))
         self._emit(snapshot, "result", {"result": result})
 
     def events(self) -> list[OperationEvent]:
@@ -625,7 +654,7 @@ def _optional_int(arguments: dict[str, Any], field_name: str) -> int | None:
         return None
     try:
         value = int(arguments[field_name])
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return None
     arguments[field_name] = value
     return value
@@ -641,7 +670,7 @@ def _target_id(arguments: dict[str, Any]) -> int | None:
             return None
         try:
             return int(target_id)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
             return None
     return None
 

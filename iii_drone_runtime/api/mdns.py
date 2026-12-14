@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import socket
+import ipaddress
 from collections.abc import Callable
 from typing import Any
 
@@ -10,6 +12,8 @@ from iii_drone_contracts import API_VERSION
 
 
 RUNTIME_API_SERVICE_TYPE = "_iii-runtime-api._tcp.local."
+
+LOGGER = logging.getLogger("iii_drone_runtime.mdns")
 
 
 def runtime_api_service_name(instance_name: str, service_type: str = RUNTIME_API_SERVICE_TYPE) -> str:
@@ -101,12 +105,30 @@ class RuntimeApiAdvertiser:
             properties=properties,
             server=self.server_name_resolver(),
         )
-        zeroconf = self.zeroconf_factory()
+        requested = service_info.name
         try:
-            zeroconf.register_service(service_info)
-        except Exception:
-            zeroconf.close()
-            raise
+            zeroconf = self.zeroconf_factory()
+        except Exception as exc:
+            LOGGER.warning("mDNS advertisement unavailable: %s; the Runtime API runs without it "
+                           "(clients reach it by its address)", exc)
+            return
+        try:
+            # Another runtime advertising the same instance name on this
+            # network (zeroconf's NonUniqueNameException) ended this process at
+            # startup: take the next free name ("<name>-2") instead.
+            zeroconf.register_service(service_info, allow_name_change=True)
+        except Exception as exc:
+            try:
+                zeroconf.close()
+            except Exception:  # silent: the advertisement is already given up and logged below
+                pass
+            LOGGER.warning("mDNS advertisement of %s failed: %s: %s; the Runtime API runs without it "
+                           "(clients reach it by its address)", requested, type(exc).__name__, exc)
+            return
+        if service_info.name != requested:
+            LOGGER.warning("mDNS name %s is taken on this network; advertised as %s", requested, service_info.name)
+        else:
+            LOGGER.info("advertised over mDNS as %s", service_info.name)
         self._zeroconf = zeroconf
         self._service_info = service_info
 
@@ -119,6 +141,8 @@ class RuntimeApiAdvertiser:
             return
         try:
             zeroconf.unregister_service(service_info)
+        except Exception as exc:
+            LOGGER.warning("mDNS unregistration of %s failed: %s", service_info.name, exc)
         finally:
             zeroconf.close()
 
@@ -155,10 +179,30 @@ def _default_advertise_host(bind_host: str, advertise_host: str | None) -> str:
         return advertise_host
     if bind_host and bind_host not in {"0.0.0.0", "::", "*"}:
         return bind_host
+    # ``gethostbyname(gethostname())`` commonly resolves to 127.0.1.1 on
+    # Debian/Ubuntu hosts.  Advertising that address makes a perfectly healthy
+    # remote runtime appear to live on the operator computer's loopback device.
+    # A connected UDP socket performs only a route lookup (no packet is sent)
+    # and gives us the address the kernel would use to reach another host.
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        return socket.gethostbyname(socket.gethostname())
-    except OSError:
-        return "127.0.0.1"
+        probe.connect(("192.0.2.1", 9))
+        routed = str(probe.getsockname()[0])
+        if not ipaddress.ip_address(routed).is_loopback:
+            return routed
+    except OSError:  # silent: absent or unreadable; the fallback stands in
+        pass
+    finally:
+        probe.close()
+    try:
+        resolved = socket.gethostbyname(socket.gethostname())
+        if not ipaddress.ip_address(resolved).is_loopback:
+            return resolved
+    except (OSError, ValueError):  # silent: absent or unreadable; the fallback stands in
+        pass
+    raise RuntimeError(
+        "cannot advertise a wildcard-bound runtime API without a routable IPv4 address"
+    )
 
 
 def _default_server_name() -> str:
@@ -169,5 +213,5 @@ def _default_server_name() -> str:
 def _inet_addresses(host: str) -> list[bytes]:
     try:
         return [socket.inet_aton(host)]
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         return []
