@@ -1030,8 +1030,22 @@ class ConfigurationPermissionGate:
             )
         return reasons
 
-    def mutating_permission(self, *, constant: bool = False) -> ConfigurationPermission:
-        reasons = self.activity_reasons()
+    def mutating_permission(
+        self, *, constant: bool = False, live_apply: bool = False
+    ) -> ConfigurationPermission:
+        """Whether a configuration write may run now.
+
+        ``live_apply``: the write sets runtime-editable values only (no
+        constant, boot-only or read-only value; not a snapshot load, default
+        sync or set-default). Such a write is allowed during an active mission
+        or Custom Operation, whatever PX4's mode (the mission flies the
+        vehicle; each node takes the value when it next reads it). Every other
+        write keeps the mission/operation refusal.
+        """
+
+        activity = self.activity_reasons()
+        in_activity_live = live_apply and not constant and bool(activity)
+        reasons = [] if in_activity_live else activity
         if self.profile not in {"sim", "hil"}:
             vehicle = self.vehicle_state_provider()
             if vehicle.source_availability != SourceAvailability.AVAILABLE:
@@ -1048,7 +1062,7 @@ class ConfigurationPermissionGate:
                     reasons.append(
                         "constant parameters require the aircraft to be disarmed and landed"
                     )
-                elif not constant and not (landed_disarmed or in_hold):
+                elif not constant and not (landed_disarmed or in_hold or in_activity_live):
                     reasons.append(
                         "live parameters require PX4 Hold or a disarmed and landed aircraft"
                     )
@@ -1106,7 +1120,10 @@ class ConfigurationRuntimeController:
         )
 
     def apply(self, request: ConfigurationApplyRequest) -> ConfigurationApplyResponse:
-        permission = self.permission_gate.mutating_permission()
+        # Runtime-editable values may be applied during a mission; each edit
+        # is then checked against its own definition below (a constant or
+        # boot-only value keeps the mission refusal).
+        permission = self.permission_gate.mutating_permission(live_apply=True)
         if not permission.allowed:
             message = "; ".join(permission.reasons)
             return ConfigurationApplyResponse(
@@ -1169,6 +1186,17 @@ class ConfigurationRuntimeController:
                 )
             else:
                 allowed.append(edit)
+        if denied and allowed and self.permission_gate.activity_reasons():
+            # During a mission a batch applies whole or not at all: one value
+            # that is not runtime-editable refuses it, nothing is written.
+            for edit in allowed:
+                denied[(edit.node_id, edit.name)] = ParameterApplyResult(
+                    node_id=edit.node_id,
+                    name=edit.name,
+                    success=False,
+                    message="not applied: the batch holds a value that cannot change during a mission or Custom Operation",
+                )
+            allowed = []
         applied = (
             self.adapter.apply(
                 ConfigurationApplyRequest(
@@ -1340,16 +1368,23 @@ class ConfigurationRuntimeController:
         self, status: ConfigurationStatus | None = None
     ) -> dict[str, Any]:
         permission = self.permission_gate.mutating_permission()
+        live_permission = self.permission_gate.mutating_permission(live_apply=True)
         constant_permission = self.permission_gate.mutating_permission(constant=True)
         divergence_reason = "configuration is divergent; reconcile exact observed values before further writes"
         write_rejections = list(permission.reasons)
+        live_rejections = list(live_permission.reasons)
         constant_rejections = list(constant_permission.reasons)
         if status is not None and status.configuration_divergent:
             write_rejections.append(divergence_reason)
+            live_rejections.append(divergence_reason)
             constant_rejections.append(divergence_reason)
         return {
+            # Snapshot writes and any write that is not runtime-editable only.
             "writes_allowed": permission.allowed and not write_rejections,
             "write_rejections": write_rejections,
+            # A write of runtime-editable values only (allowed in a mission).
+            "live_writes_allowed": live_permission.allowed and not live_rejections,
+            "live_write_rejections": live_rejections,
             "constant_writes_allowed": constant_permission.allowed
             and not constant_rejections,
             "constant_write_rejections": constant_rejections,
@@ -1364,14 +1399,20 @@ class ConfigurationRuntimeController:
     def _with_permissions(
         self, manifest: ConfigurationManifest
     ) -> ConfigurationManifest:
-        live_permission = self.permission_gate.mutating_permission()
+        live_permission = self.permission_gate.mutating_permission(live_apply=True)
+        boot_only_permission = self.permission_gate.mutating_permission()
         constant_permission = self.permission_gate.mutating_permission(constant=True)
         for node in manifest.nodes:
             for group in node.groups:
                 for parameter in group.parameters:
-                    permission = (
-                        constant_permission if parameter.constant else live_permission
-                    )
+                    if parameter.constant:
+                        permission = constant_permission
+                    elif parameter.restart_required != RestartRequired.NONE:
+                        # Boot-only (a node or III restart takes it): never
+                        # during a mission or Custom Operation.
+                        permission = boot_only_permission
+                    else:
+                        permission = live_permission
                     reasons = list(permission.reasons)
                     if parameter.readonly:
                         reasons.append("parameter is read-only")

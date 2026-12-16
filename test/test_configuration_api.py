@@ -796,8 +796,8 @@ def test_manifest_permissions_are_evaluated_once_per_parameter_class():
         def __init__(self):
             self.calls = []
 
-        def mutating_permission(self, *, constant=False):
-            self.calls.append(constant)
+        def mutating_permission(self, *, constant=False, live_apply=False):
+            self.calls.append((constant, live_apply))
             return ConfigurationPermission(allowed=True, reasons=[])
 
     gate = _Gate()
@@ -806,7 +806,8 @@ def test_manifest_permissions_are_evaluated_once_per_parameter_class():
     manifest = controller.manifest()
 
     assert manifest.nodes
-    assert gate.calls == [False, True]
+    # Runtime-editable, boot-only and constant parameters.
+    assert gate.calls == [(False, True), (False, False), (True, False)]
 
 
 def test_configuration_manifest_and_status_expose_restart_metadata_and_badges():
@@ -1253,47 +1254,88 @@ def test_configuration_commands_cover_apply_list_and_download():
     )
 
 
-def test_configuration_writes_reject_in_mission_and_active_custom_operation():
-    mission_adapter = _FakeConfigurationServer()
-    mission_client = _client(mission_adapter, mission_active=True)
-    mission_headers = _headers(mission_client)
-    operation_adapter = _FakeConfigurationServer()
-    operation_client = _client(operation_adapter, operation_active=True)
-    operation_headers = _headers(operation_client)
-
-    mission_apply = mission_client.post(
+def _apply_edits(client, headers, request_id, *edits):
+    return client.post(
         "/commands/actions/start",
-        headers=mission_headers,
+        headers=headers,
         json={
-            "request_id": "config-apply-mission",
+            "request_id": request_id,
             "command_id": CommandId.CONFIGURATION_APPLY.value,
             "parameters": {
                 "edits": [
-                    {"node_id": "controller", "name": "/control/gains/p", "value": 1.8}
+                    {"node_id": "controller", "name": name, "value": value}
+                    for name, value in edits
                 ]
             },
         },
-    )
-    mission_list = mission_client.post(
-        "/commands/actions/start",
-        headers=mission_headers,
-        json={
-            "request_id": "config-list-mission",
-            "command_id": CommandId.CONFIGURATION_LIST_SNAPSHOTS.value,
-        },
-    )
-    operation_save = operation_client.post(
-        "/configuration/snapshots/save",
-        headers=operation_headers,
-        json={"label": "blocked"},
-    )
+    ).json()
 
-    assert mission_apply.json()["accepted"] is False
-    assert "Mission mode" in mission_apply.json()["rejection"]["message"]
-    assert mission_adapter.applied == []
-    assert mission_list.json()["accepted"] is True
-    assert operation_save.json()["ok"] is False
-    assert "custom operation action is active" in operation_save.json()["message"]
+
+@pytest.mark.parametrize("activity", ["mission", "operation"])
+def test_live_values_apply_during_a_mission_or_custom_operation(activity):
+    """Runtime-editable values are tuned without ending the mission (field 2026-12-16)."""
+    adapter = _FakeConfigurationServer()
+    client = _client(
+        adapter,
+        mission_active=activity == "mission",
+        operation_active=activity == "operation",
+        # In flight, in III's mode: not Hold, not landed.
+        vehicle_provider=_vehicle_provider(
+            armed=True,
+            in_air=True,
+            mode="mission" if activity == "mission" else "custom_operation",
+        ),
+    )
+    headers = _headers(client)
+
+    parameters = _manifest_parameters(client, headers)
+    assert parameters["/control/gains/p"]["apply_allowed"] is True, parameters["/control/gains/p"]["apply_rejection_reasons"]
+    assert parameters["/control/static_frame"]["apply_allowed"] is False
+    assert parameters["/control/immutable_name"]["apply_allowed"] is False
+
+    applied = _apply_edits(client, headers, f"live-{activity}", ("/control/gains/p", 1.8))
+    assert applied["accepted"] is True, applied
+    assert [edit.name for edit in adapter.applied] == ["/control/gains/p"]
+
+
+@pytest.mark.parametrize("activity", ["mission", "operation"])
+def test_ground_only_writes_stay_refused_during_a_mission_or_custom_operation(activity):
+    adapter = _FakeConfigurationServer()
+    client = _client(
+        adapter,
+        mission_active=activity == "mission",
+        operation_active=activity == "operation",
+    )
+    headers = _headers(client)
+    reason = "Mission mode" if activity == "mission" else "custom operation action is active"
+
+    boot_only = _apply_edits(client, headers, "boot-only", ("/control/static_frame", "map"))
+    constant = _apply_edits(client, headers, "constant", ("/control/immutable_name", "beta"))
+    mixed = _apply_edits(
+        client, headers, "mixed", ("/control/gains/p", 1.8), ("/control/static_frame", "map")
+    )
+    save = client.post(
+        "/configuration/snapshots/save", headers=headers, json={"label": "blocked"}
+    ).json()
+
+    for response in (boot_only, constant, mixed):
+        assert response["accepted"] is False
+        assert reason in response["rejection"]["message"]
+    # A mixed batch writes nothing.
+    assert adapter.applied == []
+    assert save["ok"] is False and reason in save["message"]
+
+
+def test_live_apply_outside_a_mission_still_needs_hold_or_landed():
+    adapter = _FakeConfigurationServer()
+    client = _client(
+        adapter,
+        vehicle_provider=_vehicle_provider(armed=True, in_air=True, mode="position"),
+    )
+    applied = _apply_edits(client, _headers(client), "flying", ("/control/gains/p", 1.8))
+    assert applied["accepted"] is False
+    assert "PX4 Hold" in applied["rejection"]["message"]
+    assert adapter.applied == []
 
 
 def _manifest_parameters(client, headers):
@@ -1339,7 +1381,7 @@ def test_virtual_configuration_permission_ignores_vehicle_state(profile, armed, 
         vehicle_provider=_vehicle_provider(armed=armed, in_air=in_air, fresh=False),
     )
     parameters = _manifest_parameters(client, _headers(client))
-    assert parameters["/control/gains/p"]["apply_allowed"] is True
+    assert parameters["/control/gains/p"]["apply_allowed"] is True, parameters["/control/gains/p"]["apply_rejection_reasons"]
     assert parameters["/control/immutable_name"]["apply_allowed"] is True
 
 

@@ -13,10 +13,11 @@ profiles (``real``, ``opti_track``) PX4 must report the aircraft disarmed and
 landed. ``force`` proceeds only when that state is unknown or cannot be read;
 an aircraft reported armed or in flight is never overridden. Virtual profiles
 (``sim``, ``hil``) fly a simulated PX4 and are not gated. A mission or custom
-operation in progress refuses the write, as for every configuration write.
+operation in progress refuses the write, as for every configuration write
+other than a live Apply of runtime-editable values.
 
 Arming is held by the configuration server itself around the sync, as
-around every configuration write (owner
+around every ground-only configuration write (owner
 ``configuration_server/sync_default_parameter_set/<n>``, arming audit D2).
 The CLI's file write (no configuration server runs the profile) holds arming
 through the generic lease hold, ``POST /cli/arming/hold`` (``arming_lease``),

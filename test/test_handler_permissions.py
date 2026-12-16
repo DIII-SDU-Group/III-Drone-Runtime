@@ -291,11 +291,11 @@ def test_mission_mode_allows_declared_read_only_calls_and_rejects_mutations():
     assert "Mission mode" in gripper_open["rejection"]["message"]
     assert pl_start["accepted"] is False
     assert "Mission mode" in pl_start["rejection"]["message"]
-    assert config_apply["accepted"] is False
-    assert "Mission mode" in config_apply["rejection"]["message"]
+    # A runtime-editable value is tuned during the mission (field 2026-12-16).
+    assert config_apply["accepted"] is True, config_apply
     assert gripper.commands == []
     assert pl_mapper.commands == []
-    assert configuration.applied == []
+    assert [edit.name for edit in configuration.applied] == ["/control/gains/p"]
 
 
 def test_custom_operation_idle_allows_subsystem_mutations_and_active_operation_rejects_them():
@@ -342,8 +342,8 @@ def test_custom_operation_idle_allows_subsystem_mutations_and_active_operation_r
     assert "custom operation action is active" in active_gripper_response["rejection"]["message"]
     assert active_pl_response["accepted"] is False
     assert "custom operation action is active" in active_pl_response["rejection"]["message"]
-    assert active_config_response["accepted"] is False
-    assert "custom operation action is active" in active_config_response["rejection"]["message"]
+    # A runtime-editable value is tuned during the operation (field 2026-12-16).
+    assert active_config_response["accepted"] is True, active_config_response
     assert active_gripper.commands == []
     assert active_pl_mapper.commands == []
-    assert active_configuration.applied == []
+    assert active_configuration.applied
